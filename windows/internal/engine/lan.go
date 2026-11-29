@@ -31,6 +31,33 @@ import (
 // pause, or at once when the settings or the connected drives change.
 const lanRetryAfter = 30 * time.Second
 
+// How often Windows is asked how it classifies the networks while the LAN
+// access is on. Asking starts a PowerShell (about two seconds), so it is
+// done when the PC's addresses change (another network), every
+// netRecheckEvery in case the user changed the class, and every
+// lanRetryAfter while the access is paused, so that it comes back soon
+// after the network was marked as private.
+const netRecheckEvery = 10 * time.Minute
+
+// netProbeTimeout limits the first look at the networks, which the start of
+// the LAN access waits for.
+const netProbeTimeout = 15 * time.Second
+
+// probeNetworks asks Windows for the networks; tests put their own in.
+var probeNetworks = lan.Networks
+
+// netGuard is what the engine knows about the networks this PC is in,
+// guarded by mu. The LAN access pauses while all of them are public (see
+// lan.OnlyPublic).
+type netGuard struct {
+	known   bool      // Windows has answered at least once
+	public  bool      // connected to public networks only
+	names   string    // the public networks, for the message
+	key     string    // the PC's addresses the last question was asked for
+	askedAt time.Time // when Windows was asked last
+	asking  bool      // a question is on its way
+}
+
 // lanRole names one of the two LAN accesses.
 type lanRole int
 
@@ -166,6 +193,11 @@ func (e *Engine) lanWishesLocked(except string) [roleCount]lanWish {
 		case cfg.Password == "":
 			wishes[role].problem = "Set a password for the " + role.name() + " (Settings, LAN access)."
 			continue
+		case !e.net.known:
+			continue // Windows has not said yet what kind of network this is
+		case e.net.public:
+			wishes[role].problem = publicNetworkProblem(e.net.names)
+			continue
 		}
 		wishes[role] = lanWish{
 			plan: lan.Plan{
@@ -183,6 +215,7 @@ func (e *Engine) lanWishesLocked(except string) [roleCount]lanWish {
 // disconnect. It returns false if a server could not be brought into that
 // state. The caller holds actionMu.
 func (e *Engine) syncLANLocked(ctx context.Context, except string) bool {
+	e.watchNetworksLocked(ctx)
 	e.mu.Lock()
 	client := e.client
 	wishes := e.lanWishesLocked(except)
@@ -217,6 +250,76 @@ func (e *Engine) syncLANLocked(ctx context.Context, except string) bool {
 		e.publish()
 	}
 	return ok
+}
+
+// publicNetworkProblem tells why the LAN access is paused in a public network.
+func publicNetworkProblem(names string) string {
+	network := "this network"
+	if names != "" {
+		network = "this network (" + names + ")"
+	}
+	return "Paused: Windows counts " + network + " as public, like a hotel or café network, so CryptBridge keeps " +
+		"your drives out of it. At home, mark the network as private in the Windows network settings; " +
+		"the access then comes back by itself within half a minute."
+}
+
+// watchNetworksLocked keeps the engine's knowledge of the networks fresh
+// while a LAN access is on (see netRecheckEvery). The first look is waited
+// for, so that no server starts into a network nothing is known about;
+// later looks run on the side and bring the servers in line when they are
+// back. If Windows cannot be asked, the access runs as it always did: the
+// firewall rule alone keeps public networks out then. The caller holds
+// actionMu.
+func (e *Engine) watchNetworksLocked(ctx context.Context) {
+	e.mu.Lock()
+	enabled := (e.settings.LAN.Streaming.Enabled || e.settings.LAN.Full.Enabled) && !e.locked
+	guard := e.net
+	e.mu.Unlock()
+	if !enabled || guard.asking {
+		return
+	}
+	key := strings.Join(lan.Addresses(0), " ")
+	every := netRecheckEvery
+	if guard.public {
+		every = lanRetryAfter
+	}
+	if guard.known && guard.key == key && time.Since(guard.askedAt) < every {
+		return
+	}
+
+	e.mu.Lock()
+	e.net.key, e.net.askedAt, e.net.asking = key, time.Now(), true
+	e.mu.Unlock()
+	if !guard.known {
+		e.askNetworks(ctx)
+		return
+	}
+	go func() {
+		if e.askNetworks(ctx) {
+			e.actionMu.Lock()
+			defer e.actionMu.Unlock()
+			e.syncLANLocked(ctx, "")
+		}
+	}()
+}
+
+// askNetworks asks Windows for the networks and records the answer. It
+// returns true if the answer changes whether the LAN access may run.
+func (e *Engine) askNetworks(ctx context.Context) bool {
+	ctx, cancel := context.WithTimeout(ctx, netProbeTimeout)
+	defer cancel()
+	networks, err := probeNetworks(ctx)
+	public := err == nil && lan.OnlyPublic(networks)
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	changed := !e.net.known || e.net.public != public
+	e.net.known, e.net.public, e.net.asking = true, public, false
+	e.net.names = ""
+	if public {
+		e.net.names = lan.PublicNames(networks)
+	}
+	return changed
 }
 
 // reconcileLAN brings the servers in rclone in line with the wishes and

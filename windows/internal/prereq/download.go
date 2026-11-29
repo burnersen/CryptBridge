@@ -47,7 +47,7 @@ func DownloadRclone(ctx context.Context, binDir, cryptBridgeVersion string, prog
 	}
 	zipPath := filepath.Join(binDir, zipName+".part")
 	defer os.Remove(zipPath)
-	if err := fetchVerified(ctx, rcloneSources(zipName, cryptBridgeVersion), zipPath, want, progress); err != nil {
+	if err := fetchVerified(ctx, "rclone "+RcloneVersion, rcloneSources(zipName, cryptBridgeVersion), zipPath, want, progress); err != nil {
 		return Rclone{}, err
 	}
 
@@ -93,7 +93,8 @@ func rcloneSources(zipName, cryptBridgeVersion string) []string {
 
 // fetchVerified downloads url after url into path until one file has the
 // SHA-256 want. A file that does not match is deleted before the next try.
-func fetchVerified(ctx context.Context, urls []string, path, want string, progress Progress) error {
+// what names the download in the error message, e.g. "rclone 1.76.0".
+func fetchVerified(ctx context.Context, what string, urls []string, path, want string, progress Progress) error {
 	client := &http.Client{}
 	var problems []string
 	for _, url := range urls {
@@ -110,7 +111,7 @@ func fetchVerified(ctx context.Context, urls []string, path, want string, progre
 			break // cancelled: the other servers would fail the same way
 		}
 	}
-	return fmt.Errorf("the download of rclone %s failed, nothing was installed (%s)", RcloneVersion, strings.Join(problems, "; "))
+	return fmt.Errorf("the download of %s failed, nothing was installed (%s)", what, strings.Join(problems, "; "))
 }
 
 // fetchFile downloads url into path and returns its SHA-256.

@@ -57,8 +57,9 @@ drive such as `Z:`. Copy files in, open them, play films, delete them, just as o
   video players: read-only for the TV, full access for devices you trust.
 - 🌍 **Stream from anywhere** *(optional, for advanced users)*. One script turns a rented Linux server
   into an HTTPS streaming server for all your vaults, from all five clouds.
-- 🆓 **Free, open and without lock-in.** No ads, no tracking, no CryptBridge account. Every vault's
-  emergency sheet shows how to open it with plain rclone, so your files do not depend on CryptBridge.
+- 🆓 **Free, open and without lock-in.** No ads, no tracking, no CryptBridge account. The
+  [rescue file](#-your-way-back-without-cryptbridge), a single web page, opens any vault in a browser
+  without CryptBridge and without rclone, so your files never depend on this program.
 
 ## See it in action
 
@@ -76,13 +77,15 @@ drive such as `Z:`. Copy files in, open them, play films, delete them, just as o
 ## 🚀 Quick start
 
 **You need** Windows 11 (64-bit) and [WinFsp](https://winfsp.dev/rel/), a free helper that lets Windows
-show a vault as a drive. rclone does the locking: CryptBridge uses exactly the tested rclone 1.75.2. If it
+show a vault as a drive; CryptBridge installs it for you with one click, or you install it yourself.
+rclone does the locking: CryptBridge uses exactly the tested rclone 1.76.0. If it
 is missing, CryptBridge downloads it for you and checks it against a checksum built into CryptBridge.
 After a CryptBridge update, the matching rclone is downloaded by itself.
 
-1. **Install WinFsp**, then download and start **`CryptBridge.exe`** from the
+1. Download and start **`CryptBridge.exe`** from the
    [latest release](https://github.com/burnersen/CryptBridge/releases/latest). There is no installer:
-   CryptBridge lives in the system tray, next to the clock.
+   CryptBridge lives in the system tray, next to the clock. If WinFsp is missing, click **Install WinFsp**
+   on the Status tab.
 2. **Add your cloud account** (skip this for vaults on your PC): *Vaults tab > Add cloud account*, choose
    the service and sign in in your browser (MEGA: with your e-mail address and password right in
    CryptBridge). Google Drive needs [your own free Google app](docs/google-drive-app.md)
@@ -94,10 +97,35 @@ After a CryptBridge update, the matching rclone is downloaded by itself.
 > [!WARNING]
 > **Print the emergency sheet, or write down the password and the salt.** Without them nobody can open
 > your vault: not your cloud provider, not CryptBridge, not me. There is no "forgot password" for a vault.
+> CryptBridge reminds you until you confirm it, and *Test my emergency sheet* tells you whether what you
+> printed really opens the vault.
 
 Next: turn on the [app lock](docs/windows-app.md#app-lock-recommended), and read
 [how to move files you already have](docs/windows-app.md#moving-your-existing-files-into-a-vault)
 before you start. Everything else about the program: [Windows program](docs/windows-app.md).
+
+---
+
+## 🛟 Your way back, without CryptBridge
+
+Your files must never depend on this program, or on me. So every release carries
+**`CryptBridge-Rescue.html`**: one file, a web page that opens a vault in your browser.
+
+1. Open `CryptBridge-Rescue.html` with a double click (Edge or Chrome for whole vaults and large files).
+2. Choose the vault folder. For a vault in a cloud, download its folder first with the cloud's own program
+   or website; the files stay locked on the way.
+3. Type the password and the salt from the emergency sheet, and save your files.
+
+It needs no CryptBridge, no rclone, no WinFsp, no installation and no internet, and it works on Windows,
+macOS and Linux. It holds no keys and cannot send anything anywhere: the page forbids itself every
+connection. It only reads the vault and never changes it. English and German.
+
+**Get it now, not on the day you need it:** in CryptBridge on the page of a vault (*Save the rescue
+file*), or from the [latest release](https://github.com/burnersen/CryptBridge/releases/latest). Keep a copy
+with your backups, and next to the folder of a vault on a USB drive. The plain
+[rclone](https://rclone.org) commands on the emergency sheet stay as a second way.
+
+What it is made of, and how it is tested against real rclone: [Technical details](docs/technical.md#the-rescue-file).
 
 ---
 
@@ -119,6 +147,8 @@ flowchart TB
 - Upload speed limit and number of uploads at once, so games and video calls keep their line; downloads
   always run at full speed.
 - App lock with a password of your own, light or dark look, start with Windows, automatic reconnect.
+- Tells you about new versions if you say yes to it: one question to GitHub a day, nothing downloaded by
+  itself.
 
 **☁️ Clouds** · [guide](docs/cloud-accounts.md)
 
@@ -140,7 +170,8 @@ flowchart TB
 - A **streaming access** (read-only) for TVs and players, and a separate **full access** for file apps.
 - Passwords that are easy to type with a TV remote; the share follows your drives and ends when you lock.
 - One firewall rule for your private network only. CryptBridge also finds older rules that let rclone in
-  everywhere and offers to remove them.
+  everywhere and offers to remove them. In a network Windows counts as public (hotel, café), the access
+  pauses by itself.
 - On the road: through the VPN of your router.
 
 **🌍 Linux server** *(optional)* · [guide](docs/linux-server.md)
@@ -188,6 +219,8 @@ No copy and paste at hand? Save the block as a file and read it from there; the
 - **Your keys stay yours.** Settings are encrypted with your Windows account (DPAPI), and with the app
   lock also with Argon2id and AES-256. rclone keeps its configuration in memory only. Locking closes all
   drives and deletes the cache.
+- **Only the real rclone gets your keys.** CryptBridge starts `rclone.exe` only if it is exactly the
+  official file, recognised by its checksum, every time. A file that is merely called `rclone.exe` is never run.
 - **No typing errors between PC and server.** Sign-in and keys travel in an encrypted transfer block with
   a one-time code.
 - **Uploads are not cut off silently,** and drives try to come back by themselves after a crash or a cloud
@@ -212,6 +245,7 @@ changes on your system: the privacy policy in the [code signing policy](CODE_SIG
 | run my own streaming server | [Linux server](docs/linux-server.md) |
 | understand how my files are protected | [Security](docs/security.md) |
 | fix a problem | [Troubleshooting](docs/troubleshooting.md) |
+| report a security problem in confidence | [Security policy](SECURITY.md) |
 | see the rclone settings or build from source | [Technical details](docs/technical.md) |
 
 ## Troubleshooting
@@ -225,7 +259,7 @@ The most common messages. All of them, sorted by topic: [Troubleshooting](docs/t
 | "… no longer accepts the sign-in" | Click **Sign in to … again** on the Status tab. Google Drive: publish your Google app, or Google ends every sign-in after 7 days, then sign in again once. |
 | pCloud: "Invalid 'client_id'" or error 2095 | Often a passing problem at pCloud; CryptBridge reconnects by itself. For good: your [own pCloud app](docs/pcloud-app.md). |
 | Drive letter in use | Choose another letter on the page of the vault (while it is disconnected). |
-| A device at home cannot reach the LAN access | *Settings > LAN access* shows the firewall state. Windows must count your network as *private*. |
+| A device at home cannot reach the LAN access, or it says "Paused" | *Settings > LAN access* shows the firewall state. Windows must count your network as *private*; in a public one the access pauses. |
 
 Log files: Windows `%LOCALAPPDATA%\CryptBridge\logs\rclone.log` · server
 `journalctl -u 'rclone-mount-*' -u rclone-webdav -u caddy`
@@ -238,11 +272,14 @@ Log files: Windows `%LOCALAPPDATA%\CryptBridge\logs\rclone.log` · server
 - **Linux server:** download `setup.sh` again and run it:
 
   ```bash
-  curl -fsSLO https://raw.githubusercontent.com/burnersen/CryptBridge/main/linux/setup.sh
+  curl -fsSLO https://github.com/burnersen/CryptBridge/releases/latest/download/setup.sh
   sudo bash setup.sh
   ```
 
 The [release notes](https://github.com/burnersen/CryptBridge/releases) say what changed in each version.
+
+CryptBridge tells you about a new version on the Status tab if you allowed it to look (*Settings >
+Behaviour*). Every release lists the checksums of its files in `SHA256SUMS`.
 
 > **Windows SmartScreen** may warn because `CryptBridge.exe` is not code signed yet. Choose *More info* >
 > *Run anyway*. Every release is built by GitHub Actions from this repository, and free code signing
@@ -274,7 +311,7 @@ open the vault.
 ### rclone and WinFsp
 
 CryptBridge does **not** build rclone or WinFsp into the program. [rclone](https://rclone.org)
-(MIT License) runs as a separate program. CryptBridge uses exactly the tested rclone 1.75.2 and checks it
+(MIT License) runs as a separate program. CryptBridge uses exactly the tested rclone 1.76.0 and checks it
 against a checksum built into CryptBridge. After a CryptBridge update, the matching rclone is downloaded
 automatically. [WinFsp](https://winfsp.dev) (GPLv3 with FLOSS exception) is installed by you from its
 official site. WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos,
@@ -285,6 +322,11 @@ original ZIP files and of the WinFsp installer as a backup, together with both l
 official download pages come first; install the WinFsp copy only if WinFsp is not installed yet.
 
 ### Third-party components
+
+The rescue file `CryptBridge-Rescue.html` contains [tweetnacl](https://github.com/dchest/tweetnacl-js)
+(public domain), [scrypt-js](https://github.com/ricmoo/scrypt-js) and [aes-js](https://github.com/ricmoo/aes-js)
+(both MIT License) and the alphabet of [base32768](https://github.com/Max-Sum/base32768) (MIT License).
+
 
 The Windows program is built with these Go libraries. Each keeps its own license, and all of them are
 compatible with the GPLv3:

@@ -24,13 +24,13 @@ set -Eeuo pipefail
 # Tool output is parsed below; it must not depend on the system language.
 export LC_ALL=C
 
-readonly CRYPTBRIDGE_VERSION="0.13.2"
+readonly CRYPTBRIDGE_VERSION="0.14.0"
 # The one rclone CryptBridge uses: everything is tested with exactly this
 # version, and the Windows program pins the same one. The checksums are those
 # of rclone's official ZIP files, from rclone's PGP-signed SHA256SUMS list.
-readonly RCLONE_VERSION="1.75.2"
-readonly RCLONE_SHA256_LINUX_AMD64="349ac8fba6ff65d6247043f1750cdcb518ec5d500ef91463a10d37c0ccdf3702"
-readonly RCLONE_SHA256_LINUX_ARM64="7e1e8d69654941b7b7df84ee74c5f7fb09cce7d5496947fb7bf16b55ff427d10"
+readonly RCLONE_VERSION="1.76.0"
+readonly RCLONE_SHA256_LINUX_AMD64="b00f00b3266c3764413afe599d3ec316f6f43b3e0ea8a0bc1d186d2133e46df7"
+readonly RCLONE_SHA256_LINUX_ARM64="ee169016675e23a69d77240565133ff7dbc9b33d16fa8f7053d4af39f1eaeb78"
 
 # --- Files and folders ---------------------------------------------------
 # CB_TEST_ROOT moves every system path below a test folder; only the tests

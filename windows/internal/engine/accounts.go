@@ -225,8 +225,15 @@ func (e *Engine) signInLocked(ctx context.Context, client *rcd.Client, a setting
 		return nil, err
 	}
 	e.mu.Lock()
-	exe := e.rclone.Path
+	found := e.rclone
 	e.mu.Unlock()
+	if found == nil {
+		return nil, errors.New("rclone is not installed yet")
+	}
+	exe := found.Path
+	if err := e.verifyRclone(exe); err != nil {
+		return nil, err
+	}
 	if service.SignIn == cloud.SignInPassword {
 		return signInWithPassword(ctx, client, exe, remoteName(a.ID), service, creds)
 	}

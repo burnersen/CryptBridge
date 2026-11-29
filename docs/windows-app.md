@@ -24,12 +24,15 @@ vault.
 
 - Windows 11 (64-bit).
 - [WinFsp](https://winfsp.dev/rel/), a free helper that lets Windows show a vault as a drive.
-  CryptBridge tells you if it is missing. WinFsp - Windows File System Proxy, Copyright (C) Bill
+  CryptBridge tells you if it is missing and installs it for you with one click (*Install WinFsp* on the
+  Status tab): it downloads the installer of the tested version from WinFsp's own release on GitHub, checks
+  it against a checksum built into CryptBridge and starts it; Windows asks for your permission. You can
+  just as well install it yourself. WinFsp - Windows File System Proxy, Copyright (C) Bill
   Zissimopoulos, [github.com/winfsp/winfsp](https://github.com/winfsp/winfsp). Each
   [CryptBridge release](https://github.com/burnersen/CryptBridge/releases) also keeps an unchanged copy of
   the WinFsp installer as a backup. The official page comes first; install the copy only if WinFsp is not
   installed yet.
-- rclone 1.75.2, the tool that does the locking. CryptBridge uses exactly this tested version. If it is
+- rclone 1.76.0, the tool that does the locking. CryptBridge uses exactly this tested version. If it is
   missing, CryptBridge downloads it for you from rclone.org (or from a copy of the same file on GitHub)
   and checks it against a checksum built into CryptBridge. After a CryptBridge update, the matching rclone
   is downloaded automatically.
@@ -38,8 +41,9 @@ vault.
 
 ## Getting started
 
-1. **Install WinFsp**, then download and start **`CryptBridge.exe`** from the
+1. Download and start **`CryptBridge.exe`** from the
    [latest release](https://github.com/burnersen/CryptBridge/releases/latest). There is no installer.
+   If WinFsp is missing, click **Install WinFsp** on the Status tab.
    CryptBridge lives in the system tray, the small icons at the bottom right next to the clock.
 2. **Add your cloud account** (only for vaults in the cloud): *Vaults tab > Add cloud account*, choose
    the service and click *Sign in*. Your browser opens the sign-in page of the service; sign in there and
@@ -84,8 +88,20 @@ vault, the password, the salt, the advanced settings and the check code. It also
 [rclone](https://rclone.org) commands that open the vault **without CryptBridge**. Keep it like a house
 key: anyone who has it, and access to the vault's folder, can read your vault.
 
+CryptBridge reminds you, on the Status tab and on the page of the vault, until you confirm on the sheet
+that it is printed or its keys are written down. **Test my emergency sheet** lets you type the password
+and the salt from your printout: CryptBridge tells you whether they are the keys of the vault, so a
+mistake shows now and not on the day you need the sheet.
+
+**The rescue file** `CryptBridge-Rescue.html` (*Save the rescue file* on the same page) is one web page
+that opens a vault in a browser without CryptBridge and without rclone: choose the vault folder, type
+password and salt from the emergency sheet, save the files. It holds no keys. Keep a copy with your
+backups; for a vault on a USB drive, best right next to the vault's folder (not inside it: a vault folder
+holds locked files only). More: [Your way back](../README.md#-your-way-back-without-cryptbridge).
+
 On the **Settings tab**: light or dark look (or *automatic*, like Windows), *start with Windows*,
-*reconnect automatically*, the [app lock](#app-lock-recommended), the [LAN access](lan-access.md),
+*reconnect automatically*, *look for new versions* (off until you say yes: one question to GitHub a day for
+the number of the latest version; a newer one is shown on the Status tab, nothing is downloaded by itself), the [app lock](#app-lock-recommended), the [LAN access](lan-access.md),
 the **cache** and the [upload speed](#upload-speed).
 
 ## The cache

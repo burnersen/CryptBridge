@@ -222,6 +222,9 @@ function leaveVaultPage() {
   hideTransfer();
   show($("v-result"), false);
   $("v-save-result").textContent = "";
+  closeSheetTest();
+  show($("v-sheet-result"), false);
+  $("v-rescue-result").textContent = "";
 }
 
 document.querySelectorAll(".tab").forEach((t) => t.addEventListener("click", () => openTab(t.dataset.tab)));
@@ -259,6 +262,7 @@ function render(s) {
   renderAddAvailability(s);
   renderLock(s);
   renderLAN(s);
+  if (sheetVault) renderSheetConfirmed();
 }
 
 function renderPill(s) {
@@ -293,6 +297,58 @@ function renderNotices(s) {
   renderRcloneUpdate(s.rcloneUpdate);
   show($("setup-needed"), s.phase === "setup");
   renderLANNotice(s);
+  renderUpdate(s);
+  renderSheetReminder(s);
+}
+
+// ---------- new versions ----------
+
+// A build without a release version ("dev") never looks for updates.
+function isRelease(version) { return /^\d+\.\d+\.\d+$/.test(version || ""); }
+
+// renderUpdate shows a newer CryptBridge, and asks once whether CryptBridge
+// may look for new versions at all. The question waits until the one about
+// the app password is answered: one question at a time.
+function renderUpdate(s) {
+  const found = !s.locked && s.update ? s.update : null;
+  show($("update-available"), !!found);
+  if (found) $("update-title").textContent = `CryptBridge ${found.version} is available (you have ${s.version}).`;
+  const lockOffer = !s.appLock && !s.lockOffered && s.vaults.length > 0 && !s.locked;
+  show($("update-offer"), !s.locked && !s.updateCheck && isRelease(s.version) && s.vaults.length > 0 && !lockOffer);
+}
+
+$("btn-update-open").addEventListener("click", () => {
+  if (snapshot && snapshot.update) api.OpenURL(snapshot.update.url);
+});
+$("btn-update-yes").addEventListener("click", () => run($("status-message"), () => api.SetUpdateCheck(true)));
+$("btn-update-no").addEventListener("click", () => run($("status-message"), () => api.SetUpdateCheck(false)));
+
+// ---------- reminder: emergency sheets ----------
+
+// renderSheetReminder lists the vaults whose emergency sheet is not
+// confirmed yet. It is built again only when the list changes: a button
+// replaced under the mouse would swallow the click.
+let sheetReminderKey = "";
+function renderSheetReminder(s) {
+  const open = s.locked ? [] : s.vaults.filter((v) => v.hasKeys && !v.sheetConfirmed);
+  const key = open.map((v) => v.id + "\n" + v.name).join("\n\n");
+  const box = $("sheet-reminder");
+  show(box, open.length > 0);
+  if (key === sheetReminderKey) return;
+  sheetReminderKey = key;
+  box.replaceChildren();
+  if (open.length === 0) return;
+  box.append(el("strong", "", open.length === 1 ? "One emergency sheet is not confirmed yet. " :
+    `${open.length} emergency sheets are not confirmed yet. `),
+    document.createTextNode("The sheet is the only way back to a vault if this PC is lost or breaks. " +
+      "Print it or write its keys down, then confirm it on the sheet."));
+  const row = el("div", "row");
+  for (const v of open) {
+    const button = el("button", "", `Emergency sheet of ${v.name}`);
+    button.addEventListener("click", () => run($("status-message"), () => showSheet(v.id)));
+    row.append(button);
+  }
+  box.append(row);
 }
 
 // renderRcloneUpdate shows the download that replaces an older rclone,
@@ -536,6 +592,27 @@ $("btn-disconnect-all").addEventListener("click", () => run($("status-message"),
   if (pending > 0 && uploadQuestion(pending)) await api.DisconnectAll(true);
 }));
 $("winfsp-download").addEventListener("click", () => api.OpenWinFspDownload());
+// WinFsp with one click: CryptBridge downloads the installer, checks it and
+// starts it; Windows asks for permission, and the installer shows its own
+// window. The notice goes by itself once WinFsp is there.
+$("btn-install-winfsp").addEventListener("click", async () => {
+  const button = $("btn-install-winfsp");
+  const result = $("winfsp-result");
+  if (button.disabled) return;
+  button.disabled = true;
+  show(result, false);
+  show($("winfsp-bar"), true);
+  $("winfsp-fill").style.width = "0%";
+  try {
+    const note = await api.InstallWinFsp();
+    if (note) setNotice(result, "info", note);
+  } catch (err) {
+    setNotice(result, "error", errorText(err));
+  } finally {
+    show($("winfsp-bar"), false);
+    button.disabled = false;
+  }
+});
 
 // ---------- sidebar ----------
 
@@ -625,6 +702,9 @@ function renderVaultPage(s) {
   } else {
     show($("v-message"), false);
   }
+
+  show($("v-sheet-reminder"), v.hasKeys && !v.sheetConfirmed);
+  show($("v-rescue-local"), v.kind === "local");
 
   $("v-location-label").textContent = v.kind === "local" ? "Folder on this PC" : `Folder in ${v.accountName}`;
   $("v-location").textContent = v.location || "–";
@@ -1646,10 +1726,15 @@ $("btn-save-block").addEventListener("click", () => run(null, async () => {
 // essential: without it rclone stores a password that merely LOOKS obscured
 // (any 32 letters and digits do) unchanged, and the vault does not open
 // (measured with rclone 1.75.1).
+//
+// A password or salt with characters that a command line would change
+// (quotes, $, % ...) is written in rclone's own obscured spelling instead,
+// made of letters, digits, - and _ only (d.commandObscured). Then "--obscure"
+// must be left out: rclone keeps a password that is obscured already.
 function rcloneCommands(d) {
   const keys = `filename_encryption=${d.filenameEncryption} directory_name_encryption=${d.directoryNameEncryption} ` +
-    `filename_encoding=${d.filenameEncoding} suffix=${d.suffix} password="${d.password}"` +
-    (d.salt ? ` password2="${d.salt}"` : "") + " --obscure";
+    `filename_encoding=${d.filenameEncoding} suffix=${d.suffix} password="${d.commandPassword}"` +
+    (d.salt ? ` password2="${d.commandSalt}"` : "") + (d.commandObscured ? "" : " --obscure");
   let lines;
   if (d.kind === "local") {
     lines = [`rclone config create cbvault crypt remote="${d.vaultPath}" ${keys}`];
@@ -1671,7 +1756,17 @@ function rcloneCommands(d) {
     lines.push(`    (a browser opens: sign in to ${d.serviceTitle})`,
       `rclone config create cbvault crypt remote="cbcloud:${d.vaultPath}" ${keys}`);
   }
-  lines.push("    (keep --obscure: without it rclone may store the password wrongly)", "rclone ls cbvault:");
+  if (d.commandObscured) {
+    lines.push("    (password and salt stand here in rclone's own spelling, because yours contain characters",
+      "     that a command line would change. They are the same keys as in the table above.)");
+  } else {
+    lines.push("    (keep --obscure: without it rclone may store the password wrongly)");
+  }
+  if (!d.pathPlain) {
+    lines.push("    (the folder name contains special characters: if the command fails, run \"rclone config\",",
+      "     choose cbvault and type the folder in by hand)");
+  }
+  lines.push("rclone ls cbvault:");
   if (d.service === "mega") {
     // rclone signs in to MEGA on first use and keeps a session from then
     // on, so a two-factor code is needed with the first reading command only.
@@ -1712,7 +1807,15 @@ async function showSheet(id) {
       "Open an existing vault, enter folder, password and salt" +
       (d.service === "pcloud" ? " (on the Linux server: the setup asks for them)" : "") +
       ". The check code must match the one above."));
+  $("s-rescue").replaceChildren(el("strong", "", "Without any program: "), document.createTextNode(
+    "open the rescue file CryptBridge-Rescue.html in a web browser (Edge or Chrome for large vaults). " +
+    "Save it from CryptBridge now (page of the vault, Save the rescue file) and keep it with your backups; " +
+    "every release at github.com/burnersen/CryptBridge/releases has it, too. " +
+    (local ? "Choose the vault folder" : `Download the vault folder from ${d.serviceTitle} with its own program or website, choose it`) +
+    ", type password and salt from this sheet, and save your files."));
   $("s-rclone").textContent = rcloneCommands(d);
+  sheetVault = id;
+  renderSheetConfirmed();
   $("s-backup").textContent = local ?
     `Back up this vault like any folder: copy the whole folder ${d.vaultPath} to another disk. The copy stays encrypted.` : "";
   show($("sheet"), true);
@@ -1723,8 +1826,58 @@ $("btn-sheet").addEventListener("click", () => run($("v-result"), () => showShee
 function closeSheet() {
   // Do not leave the keys in the page after the sheet is closed.
   for (const id of ["s-password", "s-salt", "s-rclone"]) $(id).textContent = "";
+  sheetVault = "";
   show($("sheet"), false);
 }
+
+// The vault whose sheet is shown; "" while none is.
+let sheetVault = "";
+
+// renderSheetConfirmed shows on the sheet whether it is confirmed already.
+function renderSheetConfirmed() {
+  const v = vaultByID(sheetVault);
+  const confirmed = !!(v && v.sheetConfirmed);
+  show($("sheet-confirmed"), confirmed);
+  show($("btn-sheet-confirm"), !confirmed);
+}
+$("btn-sheet-confirm").addEventListener("click", () => run(null, async () => {
+  if (!sheetVault) return;
+  await api.ConfirmSheet(sheetVault);
+  // The new state arrives with the next snapshot; show it right away.
+  show($("sheet-confirmed"), true);
+  show($("btn-sheet-confirm"), false);
+}));
+
+// ---------- test of the emergency sheet, rescue file ----------
+
+function closeSheetTest() {
+  // The typed keys do not stay in the page.
+  $("st-password").value = "";
+  $("st-salt").value = "";
+  show($("sheet-test"), false);
+}
+$("btn-sheet-test").addEventListener("click", () => {
+  show($("v-sheet-result"), false);
+  show($("sheet-test"), true);
+  $("st-password").focus();
+});
+$("btn-sheet-test-close").addEventListener("click", closeSheetTest);
+$("btn-sheet-test-check").addEventListener("click", () => run($("v-sheet-result"), async () => {
+  const result = await api.TestSheet(currentPage, $("st-password").value, $("st-salt").value);
+  if (result.passwordFits && result.saltFits) {
+    closeSheetTest();
+    setNotice($("v-sheet-result"), "good", "Both fit: your emergency sheet opens this vault. It counts as confirmed now.");
+  } else {
+    const wrong = !result.passwordFits && !result.saltFits ? "Neither the password nor the salt fits" :
+      !result.passwordFits ? "The salt fits, but the password does not" : "The password fits, but the salt does not";
+    setNotice($("v-sheet-result"), "error", wrong + ". Compare letter by letter (upper and lower case, 0 and O, 1 and l). " +
+      "If your sheet really differs, print a new one with Show emergency sheet.");
+  }
+}));
+$("btn-rescue").addEventListener("click", () => run($("v-sheet-result"), async () => {
+  const path = await api.SaveRescueFile(currentPage);
+  $("v-rescue-result").textContent = path ? "Saved: " + path : "";
+}));
 $("btn-sheet-print").addEventListener("click", () => window.print());
 $("btn-sheet-close").addEventListener("click", closeSheet);
 
@@ -1737,6 +1890,7 @@ async function loadSettings() {
   $("opt-cache-max").value = snapshot.cacheMaxSize;
   $("opt-cache-free").value = snapshot.cacheMinFreeSpace;
   $("opt-autoreconnect").checked = snapshot.autoReconnect;
+  $("opt-updatecheck").checked = snapshot.updateCheck === "on";
   $("opt-uploads-parallel").value = snapshot.uploadsParallel || 4;
   $("opt-upload-limit").value = snapshot.uploadMaxMBps ? String(snapshot.uploadMaxMBps) : "";
   $("opt-buffer").value = snapshot.bufferSize;
@@ -1807,6 +1961,10 @@ $("btn-save-settings").addEventListener("click", () => run(null, async () => {
       bufferSize: $("opt-buffer").value.trim(),
     });
     await api.SetAutostart($("opt-autostart").checked);
+    // Stored only when it changes: leaving the box empty must not count as
+    // a "no" to the question that was never asked.
+    const wantsUpdates = $("opt-updatecheck").checked;
+    if (wantsUpdates !== (snapshot.updateCheck === "on")) await api.SetUpdateCheck(wantsUpdates);
     result.textContent = "Saved.";
   } catch (err) {
     result.textContent = errorText(err);
@@ -1851,8 +2009,9 @@ function wipePage() {
     $(id).value = "";
   }
   hideTransfer();
-  for (const id of ["add-result", "v-result", "vaults-notice", "account-result"]) show($(id), false);
+  for (const id of ["add-result", "v-result", "vaults-notice", "account-result", "v-sheet-result"]) show($(id), false);
   closeSheet();
+  closeSheetTest();
   closeBrowser();
   closeRemoveDialog();
   if (cancelPasswordDialog) cancelPasswordDialog();
@@ -2186,6 +2345,7 @@ async function init() {
   window.runtime.EventsOn("signin-link", (link) => { signInLink = link; show($("signin-link-row"), true); });
   window.runtime.EventsOn("signin-question", showQuestion);
   window.runtime.EventsOn("download-progress", (pct) => { $("download-fill").style.width = pct + "%"; });
+  window.runtime.EventsOn("winfsp-progress", (pct) => { $("winfsp-fill").style.width = pct + "%"; });
   applyAddMode();
   services = (await api.Services()) || [];
   const s = await api.GetSnapshot();

@@ -33,6 +33,9 @@ const (
 	// secretBytes is the amount of randomness in the remote control password.
 	secretBytes = 24
 
+	// rcPassEnv is how rclone reads --rc-pass from the environment.
+	rcPassEnv = "RCLONE_RC_PASS"
+
 	// startAttempts covers the rare case that the free port we picked is
 	// taken by someone else before rclone binds it.
 	startAttempts = 3
@@ -114,11 +117,13 @@ func startOnce(ctx context.Context, opts Options) (*Client, error) {
 		return nil, err
 	}
 
+	// The password goes through the environment (rclone reads every flag
+	// from RCLONE_<FLAG> too), not the command line: command lines are shown
+	// by the task manager and recorded by security software.
 	args := []string{
 		"rcd",
 		"--rc-addr", fmt.Sprintf("127.0.0.1:%d", port),
 		"--rc-user", rcUser,
-		"--rc-pass", pass,
 		// Lets CryptBridge read the first bytes of a file (vault detection)
 		// through the same password-protected local API.
 		"--rc-serve",
@@ -139,7 +144,7 @@ func startOnce(ctx context.Context, opts Options) (*Client, error) {
 	args = append(args, opts.ExtraArgs...)
 
 	cmd := exec.Command(opts.RcloneExe, args...)
-	cmd.Env = append(os.Environ(), opts.Env...)
+	cmd.Env = append(append(os.Environ(), opts.Env...), rcPassEnv+"="+pass)
 	cmd.SysProcAttr = hiddenDetachedProcess()
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("start rclone: %w", err)

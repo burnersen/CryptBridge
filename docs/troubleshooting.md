@@ -16,6 +16,8 @@
 |---|---|
 | "These keys do NOT open the vault" | Password, salt, folder or an advanced setting does not match. Nothing was changed. Check them against your emergency sheet. |
 | "The folder … in … is empty or gone" | The vault's folder in the cloud was renamed or moved. Nothing was connected or written. Rename it back, or add the vault again from its new place. |
+| "… is not the rclone … CryptBridge is tested with (its checksum differs)" | CryptBridge starts only the official `rclone.exe`, recognised by its checksum. A file from elsewhere (next to CryptBridge.exe, on the PATH) is not used: click **Download rclone** on the Status tab. A changed file in CryptBridge's own folder is replaced by itself. |
+| The emergency sheet is lost, or CryptBridge no longer runs | With password and salt, the [rescue file](../README.md#-your-way-back-without-cryptbridge) opens the vault in a web browser. Without password and salt, nobody can open the vault. |
 | Remove refuses: files still wait | Connect the vault and let the uploads finish; removing it now would lose those files. |
 
 ## Signing in to a cloud
@@ -51,6 +53,7 @@
 
 | Problem | What to do |
 |---|---|
+| The LAN access says "Paused: Windows counts this network as public" | In a public network (hotel, café) CryptBridge keeps your drives out of the network. At home, set your network to *private* in the Windows network settings (*Settings > LAN access* has a button for them); the access comes back by itself within half a minute. |
 | A device at home cannot reach the LAN access | *Settings > LAN access* shows the firewall state: allow it there if needed, and set your network to *private* in Windows if CryptBridge says it is public. Use the address shown there; the PC must be awake. See [LAN access](lan-access.md#the-firewall-check). |
 | "port … is used by another program" | Choose another port (1024 to 65535) for that access and save. The two accesses need different ports. |
 

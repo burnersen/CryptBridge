@@ -10,7 +10,7 @@ lists the commands. Existing rclone crypt vaults work as well.
 
 CryptBridge does **not** build rclone or WinFsp into the program. [rclone](https://rclone.org)
 (MIT License) runs as a separate program. The Windows program and the Linux setup use exactly the tested
-rclone 1.75.2 and check every download against a checksum built into CryptBridge: from rclone.org first,
+rclone 1.76.0 and check every download against a checksum built into CryptBridge: from rclone.org first,
 then from rclone's release on GitHub, then from the copy kept with the CryptBridge release. After a
 CryptBridge update, the matching rclone is downloaded automatically. [WinFsp](https://winfsp.dev)
 (GPLv3 with FLOSS exception) is installed by you from its official site. WinFsp - Windows File System
@@ -40,6 +40,9 @@ In the Windows program, every cloud vault has a use that sets `--vfs-read-chunk-
 [What a vault is used for](windows-app.md#what-a-vault-is-used-for). The values live in
 `windows/internal/tuning`. The server always uses the film values.
 
+rclone's control API listens on `127.0.0.1` only, with a random password per start. The password reaches
+rclone through the environment, not the command line.
+
 `--no-modtime` is used for the server's WebDAV only. The drives keep real file dates: the clouds deliver
 them with every folder listing, so they cost nothing, and you can sort by date.
 
@@ -49,6 +52,34 @@ from its cache ends the upload batcher of the same Dropbox folder, and every lat
 
 Vaults on the PC do not need any of the streaming values: they use `--vfs-cache-mode writes`,
 `--vfs-cache-max-age 1m` and `--dir-cache-time 10s`.
+
+## The rescue file
+
+`CryptBridge-Rescue.html` opens a vault in a web browser, without CryptBridge and without rclone. It is a
+second, independent reading of the [rclone crypt format](https://rclone.org/crypt/#file-formats), in
+JavaScript:
+
+- **Keys:** scrypt (N=16384, r=8, p=1) of password and salt gives the key of the contents, the key of the
+  names and the names' tweak.
+- **Contents:** blocks of 64 KiB sealed with NaCl secretbox (XSalsa20, Poly1305). A wrong key or a changed
+  byte is noticed in every block.
+- **Names:** AES-256 in EME mode, written as base32, base64 or base32768; also rclone's *obfuscate* and
+  *off*.
+
+The sources are in [`rescue/`](../rescue): `src/crypt.js` (the format), `src/app.js` (the page), and
+three unchanged library files in `vendor/` (tweetnacl, scrypt-js, aes-js; the build checks their SHA-256).
+`node rescue/build.mjs` puts everything into the one file `windows/internal/rescue/CryptBridge-Rescue.html`,
+which the Windows program carries inside and every release has as a file of its own. It needs nothing but
+Node; no packages are installed.
+
+The page allows itself nothing but its own script and style, by their checksums (Content Security
+Policy): it cannot load anything and cannot connect to anything. To save a whole vault it uses the
+browser's folder access (Edge, Chrome); other browsers save file by file.
+
+Tests: `node --test rescue/test/crypt.test.mjs` lets real rclone write vaults in every kind of name
+encryption and checks that the page's code gets every name and every byte back, that wrong keys are
+noticed and that damaged files are told apart (set `CRYPTBRIDGE_TEST_RCLONE` to an rclone).
+`rescue/test/page.browser.mjs` drives the finished page in Chromium (needs Playwright).
 
 ## Building from source
 
@@ -61,13 +92,17 @@ pwsh -File windows\build.ps1
 The version lives in one place, the file `VERSION`; the build script writes it into the program, its file
 properties and `linux/setup.sh`. Tests: `go test ./...` in `windows/`, `bash linux/tests/functions_test.sh`.
 
+Every pull request and every push to `main` is tested by `.github/workflows/ci.yml`: the Go tests on
+Windows with exactly the pinned rclone, the tests of the Linux setup, and the rescue file against real
+rclone. The actions of all workflows are pinned to a commit.
+
 Releases are built by GitHub with `.github/workflows/release.yml`: push a tag such as `v0.12.0` (equal
 to `VERSION`), or start it on `main` under *Actions > Release > Run workflow*, which makes the tag from
 `VERSION`. On a fresh Windows machine it collects the backup copies
 (`windows/release-assets.ps1`), runs the tests with exactly the pinned rclone, builds `CryptBridge.exe`
 (`windows/build.ps1`) and publishes the release. Its text is the backup part followed by
 `.github/release-notes/<version>.md`, which has to be in the tagged commit. If any step fails, nothing
-is published. Ticking *dry run* (any branch) runs all of it without signing, tagging or publishing.
+is published. Every release carries `SHA256SUMS` and GitHub's attestation of where its files were built. Ticking *dry run* (any branch) runs all of it without signing, tagging or publishing.
 
 Code signing through the SignPath Foundation is prepared in the same workflow and stays off until it is
 set up: [`.signpath/README.md`](../.signpath/README.md). Only `CryptBridge.exe` is ever signed; the

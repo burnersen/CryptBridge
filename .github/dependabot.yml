@@ -1,0 +1,16 @@
+# Keeps the GitHub Actions used by the workflows current. They are pinned to
+# a commit (a tag can be moved to other code, a commit cannot), so they do
+# not update by themselves: Dependabot opens a pull request once a month,
+# which the tests check like any other change.
+#
+# The Go modules are looked after by the security guard
+# (.github/workflows/guard.yml), which reacts to published flaws only.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ['*']

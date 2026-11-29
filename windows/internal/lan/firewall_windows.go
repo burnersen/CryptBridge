@@ -49,13 +49,6 @@ const (
 // ErrDeclined: the user said no when Windows asked for permission.
 var ErrDeclined = errors.New("Windows did not get permission to change the firewall")
 
-// Network is a network connection as Windows classifies it.
-type Network struct {
-	Name     string `json:"name"`
-	Adapter  string `json:"adapter"`
-	Category string `json:"category"` // "Private", "Public" or "DomainAuthenticated"
-}
-
 // Rule is another firewall rule that lets rclone in.
 type Rule struct {
 	ID      string `json:"id"` // Windows' own name of the rule, unique
@@ -327,4 +320,31 @@ exit 0`
 		return fmt.Errorf("change the Windows firewall: %s", text)
 	}
 	return fmt.Errorf("change the Windows firewall: PowerShell ended with code %d", code)
+}
+
+// networksTimeout limits a look at the networks; PowerShell needs about two
+// seconds to start (measured).
+const networksTimeout = 15 * time.Second
+
+// Networks lists the networks this PC is connected to and how Windows
+// classifies each. It needs no administrator rights.
+func Networks(ctx context.Context) ([]Network, error) {
+	ctx, cancel := context.WithTimeout(ctx, networksTimeout)
+	defer cancel()
+	script := `$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false
+$networks = @(Get-NetConnectionProfile -ErrorAction SilentlyContinue | ForEach-Object {
+  [ordered]@{ name = $_.Name; adapter = $_.InterfaceAlias; category = $_.NetworkCategory.ToString() } })
+ConvertTo-Json -InputObject $networks -Compress -Depth 3`
+	output, err := runPowerShell(ctx, script)
+	if err != nil {
+		return nil, fmt.Errorf("look at the networks: %w", err)
+	}
+	var networks []Network
+	if len(output) > 0 {
+		if err := json.Unmarshal(output, &networks); err != nil {
+			return nil, fmt.Errorf("look at the networks: unexpected answer: %w", err)
+		}
+	}
+	return networks, nil
 }

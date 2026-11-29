@@ -1,0 +1,125 @@
+# CryptBridge (https://github.com/burnersen/CryptBridge)
+# Copyright (C) 2026 burnersen
+# SPDX-License-Identifier: GPL-3.0-only
+#
+# Tests every change: on every pull request and on every push to main.
+# (The release workflow tests once more before it publishes anything.)
+#
+#   windows  go vet and all Go tests of the Windows program, with exactly
+#            the rclone the program pins (checked against the checksum in
+#            prereq.go), and a build of every package.
+#   linux    the tests of the Linux setup, a syntax check of the shell
+#            scripts, and the rescue file: it must match its sources, and its
+#            reading of vaults is checked against the pinned rclone.
+#
+# The actions are pinned to a commit, not a tag: a tag can be moved to other
+# code later, a commit cannot.
+
+name: Tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: windows/go.mod
+          cache-dependency-path: windows/go.sum
+
+      - name: Get the pinned rclone
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $go = [IO.File]::ReadAllText('windows/internal/prereq/prereq.go')
+          $version = [regex]::Match($go, '(?m)^const RcloneVersion = "(\d+\.\d+\.\d+)"').Groups[1].Value
+          $zips = [regex]::Match($go, '(?ms)^var rcloneZipSHA256 = map\[string\]string\{(.*?)^\}').Groups[1].Value
+          $want = [regex]::Match($zips, '"windows-amd64": "([0-9a-f]{64})"').Groups[1].Value
+          if (-not $version -or -not $want) { throw 'rclone version or checksum not found in prereq.go' }
+          $name = "rclone-v$version-windows-amd64.zip"
+          $zip = Join-Path $env:RUNNER_TEMP $name
+          $done = $false
+          foreach ($url in "https://downloads.rclone.org/v$version/$name", "https://github.com/rclone/rclone/releases/download/v$version/$name") {
+              try {
+                  Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
+                  if ((Get-FileHash $zip -Algorithm SHA256).Hash.ToLower() -eq $want) { $done = $true; break }
+                  Write-Host "::warning::$url delivered a file with another checksum"
+              } catch {
+                  Write-Host "::warning::$url failed: $_"
+              }
+          }
+          if (-not $done) { throw "rclone $version could not be downloaded with the checksum in prereq.go" }
+          $dir = Join-Path $env:RUNNER_TEMP 'rclone'
+          Expand-Archive $zip -DestinationPath $dir
+          $exe = Get-ChildItem $dir -Recurse -Filter rclone.exe | Select-Object -First 1
+          "CRYPTBRIDGE_TEST_RCLONE=$($exe.FullName)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "rclone $version, checksum matches"
+
+      - name: go vet
+        working-directory: windows
+        run: go vet ./...
+
+      - name: go test
+        working-directory: windows
+        run: go test ./...
+
+      - name: go build
+        working-directory: windows
+        run: go build ./...
+
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      - name: Shell scripts (syntax and errors)
+        run: |
+          bash -n linux/setup.sh
+          bash -n .github/guard/guard.sh
+          bash -n linux/tests/functions_test.sh
+          shellcheck --severity=error linux/setup.sh .github/guard/guard.sh linux/tests/functions_test.sh
+
+      - name: Tests of the Linux setup
+        run: bash linux/tests/functions_test.sh
+
+      - name: Get the pinned rclone
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^readonly RCLONE_VERSION="\([0-9.]*\)"$/\1/p' linux/setup.sh)"
+          want="$(sed -n 's/^readonly RCLONE_SHA256_LINUX_AMD64="\([0-9a-f]\{64\}\)"$/\1/p' linux/setup.sh)"
+          [ -n "$version" ] && [ -n "$want" ]
+          name="rclone-v$version-linux-amd64.zip"
+          for url in "https://downloads.rclone.org/v$version/$name" "https://github.com/rclone/rclone/releases/download/v$version/$name"; do
+            if curl -fsSL --retry 3 --max-time 300 "$url" -o "$RUNNER_TEMP/$name" &&
+              echo "$want  $RUNNER_TEMP/$name" | sha256sum -c -; then
+              unzip -q -o "$RUNNER_TEMP/$name" -d "$RUNNER_TEMP"
+              echo "CRYPTBRIDGE_TEST_RCLONE=$RUNNER_TEMP/rclone-v$version-linux-amd64/rclone" >> "$GITHUB_ENV"
+              exit 0
+            fi
+          done
+          echo "rclone $version could not be downloaded with the checksum in setup.sh" >&2
+          exit 1
+
+      - name: 'Rescue file: up to date with its sources'
+        run: node rescue/build.mjs --check
+
+      - name: 'Rescue file: opens vaults written by rclone'
+        run: node --test rescue/test/crypt.test.mjs

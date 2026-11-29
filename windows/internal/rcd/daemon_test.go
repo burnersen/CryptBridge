@@ -103,3 +103,38 @@ func TestAttachWrongProcess(t *testing.T) {
 		t.Fatal("Attach accepted a port answered by a different process")
 	}
 }
+
+// The password reaches rclone through the environment, not the command
+// line. This makes sure it still arrives: the right one opens the API, a
+// wrong one and none at all do not.
+func TestStartProtectsTheAPIWithItsPassword(t *testing.T) {
+	exe := testrclone.Path(t)
+	dir := t.TempDir()
+	stateFile := filepath.Join(dir, "rcd.json")
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+
+	client, err := Start(ctx, Options{RcloneExe: exe, StateFile: stateFile, ConfigFile: filepath.Join(dir, "rclone.conf")})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer Stop(ctx, client, stateFile)
+
+	state, err := readState(stateFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.Pass == "" {
+		t.Fatal("no password in the state")
+	}
+	if err := newClient(state).Ping(ctx); err != nil {
+		t.Fatalf("the right password was refused: %v", err)
+	}
+	for name, pass := range map[string]string{"wrong": state.Pass + "x", "empty": ""} {
+		forged := state
+		forged.Pass = pass
+		if err := newClient(forged).Ping(ctx); err == nil {
+			t.Fatalf("the API answered with the %s password", name)
+		}
+	}
+}

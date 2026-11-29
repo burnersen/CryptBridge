@@ -11,6 +11,11 @@ set -Eeuo pipefail
 : "${GUARD_NAME:?}" "${GUARD_MODULES:?}" "${GUARD_GO:?}" "${GUARD_TEST:?}" "${GUARD_NOTES:?}" "${GUARD_RELEASE:?}"
 GUARD_LANG="${GUARD_LANG:-en}"
 GUARD_DRY="${GUARD_DRY:-false}"
+# The scanner itself: a fixed version, raised by hand, never "latest".
+GUARD_GOVULNCHECK="${GUARD_GOVULNCHECK:-v1.10.0}"
+# How often "update, then scan again" is repeated: the fix of one flaw can
+# bring a module version that has another known flaw with a later fix.
+MAX_ROUNDS=3
 GO_FILE=".github/guard/go-version"
 ISSUE_TITLE="Security guard needs a look"
 WORK="${RUNNER_TEMP:-/tmp}/guard"
@@ -53,10 +58,56 @@ fixable() {
   jq -r 'select(.finding and .finding.fixed_version) | "\(.finding.trace[0].module) \(.finding.osv)"' "$1" | sort -u
 }
 
+# fixed_in <json> <module>: the lowest version of the module that fixes every
+# flaw found in it, i.e. the highest of the versions the findings name.
+fixed_in() {
+  jq -r --arg m "$2" 'select(.finding and .finding.fixed_version and .finding.trace[0].module == $m) | .finding.fixed_version' "$1" |
+    sort -V | tail -n 1
+}
+
+# release_for <dir> <module> <version>: the version to take for a fix. The
+# flaw database sometimes names a commit between two releases
+# ("v0.58.1-0.2026...") as the fix; then the next real release is taken,
+# so that the program is never built from an unreleased state.
+release_for() {
+  local d="$1" m="$2" want="$3" v
+  case "$want" in
+    *-*) ;;
+    *) echo "$want"; return ;;
+  esac
+  while read -r v; do
+    if [ "$v" != "$want" ] && [ "$(printf '%s\n%s\n' "$want" "$v" | sort -V | head -n 1)" = "$want" ]; then
+      echo "$v"
+      return
+    fi
+  done < <(cd "$d" && go list -m -versions "$m" 2>/dev/null | tr ' ' '\n' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V)
+  echo "$want"
+}
+
+# update_modules <json>: raises every module with a finding in <json> to the
+# version that fixes it. Not to the newest version: a fix is wanted, not
+# whatever else was published since.
+update_modules() {
+  local json="$1" d m want
+  for d in $GUARD_MODULES; do
+    while read -r m; do
+      [ -n "$m" ] || continue
+      want=$(fixed_in "$json" "$m")
+      [ -n "$want" ] || continue
+      want=$(release_for "$d" "$m" "$want")
+      if grep -qE "^\s*(require )?$m v" "$d/go.mod"; then
+        log "$d: $m -> $want"
+        (cd "$d" && go get "$m@$want")
+      fi
+    done < <(fixable "$json" | awk '$1!="stdlib"{print $1}' | sort -u)
+    (cd "$d" && go mod tidy)
+  done
+}
+
 # --- 1. scan the code as it ships ----------------------------------------
 gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/guard.yml/enable" >/dev/null 2>&1 || true
 log "shipped with $(go version)"
-go install golang.org/x/vuln/cmd/govulncheck@latest
+go install "golang.org/x/vuln/cmd/govulncheck@$GUARD_GOVULNCHECK"
 scan "$WORK/before.json"
 fixable "$WORK/before.json" > "$WORK/found.txt"
 if [ ! -s "$WORK/found.txt" ] && [ "${GUARD_SIMULATE:-false}" = true ] && [ "$GUARD_DRY" = true ]; then
@@ -85,27 +136,32 @@ if [ -n "$std_ids" ]; then
   fi
 fi
 updated=""
-for d in $GUARD_MODULES; do
-  for m in $mods; do
-    if grep -qE "^\s*(require )?$m v" "$d/go.mod"; then
-      (cd "$d" && go get "$m@latest")
-    fi
-  done
-  (cd "$d" && go mod tidy)
+update_modules "$WORK/before.json"
+
+# --- 3. check again and test ---------------------------------------------
+go install "golang.org/x/vuln/cmd/govulncheck@$GUARD_GOVULNCHECK"
+for round in $(seq 1 "$MAX_ROUNDS"); do
+  scan "$WORK/after.json"
+  fixable "$WORK/after.json" > "$WORK/left.txt"
+  [ -s "$WORK/left.txt" ] || break
+  [ "$round" -lt "$MAX_ROUNDS" ] || break
+  # Flaws that only show now (in a version just brought in) count like the
+  # first ones: they go into the release text, and their fix is taken.
+  log "still found after round $round:"; cat "$WORK/left.txt"
+  cat "$WORK/left.txt" >> "$WORK/found.txt"
+  sort -u -o "$WORK/found.txt" "$WORK/found.txt"
+  update_modules "$WORK/after.json"
 done
+if [ -s "$WORK/left.txt" ]; then
+  fail "After the update these flaws are still there: $(tr '\n' ';' < "$WORK/left.txt")"
+fi
+mods=$(awk '$1!="stdlib"{print $1}' "$WORK/found.txt" | sort -u | tr '\n' ' ')
 for m in $mods; do
   v=$(cd "$(echo "$GUARD_MODULES" | awk '{print $1}')" && go list -m -f '{{.Version}}' "$m" 2>/dev/null || true)
   [ -z "$v" ] && for d in $GUARD_MODULES; do v=$(cd "$d" && go list -m -f '{{.Version}}' "$m" 2>/dev/null || true); [ -n "$v" ] && break; done
   updated="$updated$m ${v#v}"$'\n'
 done
 
-# --- 3. check again and test ---------------------------------------------
-go install golang.org/x/vuln/cmd/govulncheck@latest
-scan "$WORK/after.json"
-fixable "$WORK/after.json" > "$WORK/left.txt"
-if [ -s "$WORK/left.txt" ]; then
-  fail "After the update these flaws are still there: $(tr '\n' ';' < "$WORK/left.txt")"
-fi
 log "testing: $GUARD_TEST"
 bash -c "$GUARD_TEST" > "$WORK/test.txt" 2>&1 || fail "The tests failed after the update. Last lines:
 \`\`\`

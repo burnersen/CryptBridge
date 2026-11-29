@@ -33,6 +33,9 @@ func TestBuiltInChecksums(t *testing.T) {
 		if want := "rclone-v" + RcloneVersion + "-windows-" + goarch + ".zip"; name != want {
 			t.Errorf("%s: zip name %q, want %q", goarch, name, want)
 		}
+		if exe := rcloneExeSHA256["windows-"+goarch]; !hex64.MatchString(exe) || exe == sum {
+			t.Errorf("%s: checksum of rclone.exe %q", goarch, exe)
+		}
 	}
 	if _, _, err := rcloneZip("386"); err == nil || !strings.Contains(err.Error(), "386") {
 		t.Errorf("an unknown processor must be a clear error, got %v", err)
@@ -94,7 +97,7 @@ func TestFetchVerifiedTriesTheNextServer(t *testing.T) {
 	base, asked := fakeServers(t, good)
 	path := filepath.Join(t.TempDir(), "rclone.zip.part")
 
-	err := fetchVerified(context.Background(), []string{base + "/missing", base + "/wrong", base + "/good", base + "/later"},
+	err := fetchVerified(context.Background(), "rclone", []string{base + "/missing", base + "/wrong", base + "/good", base + "/later"},
 		path, sha256Hex(good), nil)
 	if err != nil {
 		t.Fatal(err)
@@ -112,7 +115,7 @@ func TestFetchVerifiedRejectsAWrongChecksum(t *testing.T) {
 	base, _ := fakeServers(t, []byte("the real rclone zip"))
 	path := filepath.Join(t.TempDir(), "rclone.zip.part")
 
-	err := fetchVerified(context.Background(), []string{base + "/wrong", base + "/missing"}, path,
+	err := fetchVerified(context.Background(), "rclone", []string{base + "/wrong", base + "/missing"}, path,
 		sha256Hex([]byte("the real rclone zip")), nil)
 	if err == nil {
 		t.Fatal("a file with the wrong checksum must not count")
@@ -290,7 +293,7 @@ func TestDownloadRcloneLive(t *testing.T) {
 		parsed, _ := url.Parse(source)
 		t.Run(parsed.Host, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), zipName)
-			if err := fetchVerified(context.Background(), []string{source}, path, want, nil); err != nil {
+			if err := fetchVerified(context.Background(), "rclone", []string{source}, path, want, nil); err != nil {
 				t.Fatal(err)
 			}
 			t.Logf("%s matches the built-in checksum", source)
@@ -305,5 +308,39 @@ func TestDownloadRcloneLive(t *testing.T) {
 	t.Logf("downloaded %+v, %d progress reports", got, calls)
 	if got.Version != RcloneVersion || calls == 0 {
 		t.Fatalf("unexpected result %+v, %d progress reports", got, calls)
+	}
+}
+
+func TestWinFspSources(t *testing.T) {
+	got := winFspSources("0.9.2")
+	want := []string{
+		"https://github.com/winfsp/winfsp/releases/download/" + WinFspTag + "/" + WinFspInstaller,
+		"https://github.com/burnersen/CryptBridge/releases/download/v0.9.2/" + WinFspInstaller,
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("got\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+	if got := winFspSources("dev"); len(got) != 1 {
+		t.Errorf("an unreleased version has no copy of its own, got %v", got)
+	}
+	// A beta must never be pinned: WinFsp marks them with a B in the tag.
+	if !regexp.MustCompile(`^v\d+\.\d+$`).MatchString(WinFspTag) {
+		t.Errorf("WinFsp tag %q is not a stable release", WinFspTag)
+	}
+	if !regexp.MustCompile(`^[0-9a-f]{64}$`).MatchString(winFspSHA256) {
+		t.Errorf("WinFsp checksum %q", winFspSHA256)
+	}
+}
+
+func TestVerifyWinFspInstaller(t *testing.T) {
+	path := filepath.Join(t.TempDir(), WinFspInstaller)
+	if err := os.WriteFile(path, []byte("not the installer"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyWinFspInstaller(path); err == nil {
+		t.Fatal("another file was accepted as the WinFsp installer")
+	}
+	if err := VerifyWinFspInstaller(path + ".missing"); err == nil {
+		t.Fatal("a missing file was accepted")
 	}
 }

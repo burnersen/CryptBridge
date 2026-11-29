@@ -25,6 +25,7 @@ import (
 	"github.com/burnersen/CryptBridge/windows/internal/rcd"
 	"github.com/burnersen/CryptBridge/windows/internal/settings"
 	"github.com/burnersen/CryptBridge/windows/internal/tuning"
+	"github.com/burnersen/CryptBridge/windows/internal/update"
 )
 
 const (
@@ -96,6 +97,8 @@ type Snapshot struct {
 	Locked            bool              `json:"locked"`          // the app password is needed first
 	UnlockConnects    []string          `json:"unlockConnects"`  // letters of the drives that connect after unlocking
 	LAN               LANStatus         `json:"lan"`
+	UpdateCheck       string            `json:"updateCheck"` // "on", "off", or "" while the user was not asked
+	Update            *update.Release   `json:"update"`      // a newer CryptBridge, if the check found one
 }
 
 // RcloneUpdate is the progress of downloading the rclone version this
@@ -155,7 +158,10 @@ type Engine struct {
 	accounts  map[string]*accountRuntime // by account ID (see accounts.go)
 	vaults    map[string]*vaultRuntime   // by vault ID
 	lan       lanRuntime                 // the LAN server (see lan.go)
+	net       netGuard                   // the networks this PC is in (see lan.go)
 	listeners []func(Snapshot)
+
+	updates updateWatch // the look for a newer CryptBridge (see updates.go)
 
 	// The download replacing an older rclone, guarded by mu; nil otherwise.
 	rcloneUpdate *RcloneUpdate
@@ -223,6 +229,8 @@ func (e *Engine) snapshotLocked() Snapshot {
 		Locked:            e.locked,
 		UnlockConnects:    []string{},
 		LAN:               e.lanStatusLocked(),
+		UpdateCheck:       s.UpdateCheck,
+		Update:            e.updates.found, // replaced, never changed: safe to share
 	}
 	for _, a := range s.Accounts {
 		snap.Accounts = append(snap.Accounts, e.accountSnapshotLocked(a, s))
@@ -442,6 +450,9 @@ func (e *Engine) ensureDaemonLocked(ctx context.Context) (*rcd.Client, error) {
 		// the limits, never the drives.
 		_ = uploads.Apply(ctx, client)
 	} else {
+		if err := e.verifyRclone(exe); err != nil {
+			return nil, err
+		}
 		rotateLog(e.paths.RcloneLog)
 		client, err = rcd.Start(ctx, rcd.Options{
 			RcloneExe:  exe,
@@ -461,6 +472,22 @@ func (e *Engine) ensureDaemonLocked(ctx context.Context) (*rcd.Client, error) {
 	e.client = client
 	e.mu.Unlock()
 	return client, nil
+}
+
+// verifyRclone makes sure, right before rclone.exe is started, that the file
+// is still the official rclone CryptBridge found (prereq.VerifyRclone): it
+// gets the sign-ins and the vault keys. A file that was changed since is
+// not started and forgotten, so that the next try looks for rclone afresh
+// and downloads it again if need be.
+func (e *Engine) verifyRclone(exe string) error {
+	err := prereq.VerifyRclone(exe)
+	if err == nil {
+		return nil
+	}
+	e.mu.Lock()
+	e.rclone = nil
+	e.mu.Unlock()
+	return fmt.Errorf("rclone was not started: %v", err)
 }
 
 // ensureRemotesLocked registers accounts and vaults with rclone unless they
@@ -568,6 +595,7 @@ func (e *Engine) monitor(ctx context.Context) {
 			return
 		case <-ticker.C:
 		}
+		e.watchForUpdate(ctx)
 		e.checkOnce(ctx)
 	}
 }
