@@ -26,6 +26,13 @@
 # is released unsigned, exactly as before. Only CryptBridge.exe is ever
 # signed: the rclone and WinFsp copies stay exactly as their projects
 # published them.
+#
+# Every release carries SHA256SUMS, the checksums of all its files, and
+# GitHub's proof of where the files were built (an attestation, checked
+# with "gh attestation verify <file> --repo burnersen/CryptBridge").
+#
+# The actions are pinned to a commit, not a tag: a tag can be moved to other
+# code later, a commit cannot.
 
 name: Release
 
@@ -48,6 +55,9 @@ on:
 permissions:
   contents: write
   actions: read
+  # For the attestation (proof of where the files were built).
+  id-token: write
+  attestations: write
 
 env:
   DRY_RUN: ${{ github.event_name == 'pull_request' || inputs.dry_run == true }}
@@ -65,7 +75,7 @@ jobs:
       run:
         shell: pwsh
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Check the tag against VERSION and the release text
         env:
@@ -92,7 +102,7 @@ jobs:
           "VERSION=$version" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
           "TAG=$tag" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: windows/go.mod
           cache-dependency-path: windows/go.sum
@@ -107,6 +117,12 @@ jobs:
           Expand-Archive $zip.FullName -DestinationPath $dir
           $exe = Get-ChildItem $dir -Recurse -Filter rclone.exe | Select-Object -First 1
           "CRYPTBRIDGE_TEST_RCLONE=$($exe.FullName)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+
+      # The rescue file inside the program must be the one its sources give.
+      - name: Check the rescue file
+        run: |
+          node rescue/build.mjs --check
+          if ($LASTEXITCODE -ne 0) { throw 'the rescue file is not up to date' }
 
       - name: Test and build CryptBridge.exe
         run: ./windows/build.ps1
@@ -145,7 +161,7 @@ jobs:
       - name: 'code signing: upload the exe'
         id: unsigned
         if: steps.signing.outputs.enabled == 'true'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: unsigned
           path: sign/unsigned
@@ -153,7 +169,7 @@ jobs:
 
       - name: 'code signing: sign (approve the request in SignPath)'
         if: steps.signing.outputs.enabled == 'true'
-        uses: signpath/github-action-submit-signing-request@v3
+        uses: signpath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b # v3.2
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
           organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
@@ -175,11 +191,43 @@ jobs:
 
       - name: 'dry run: keep the exe on the run page'
         if: env.DRY_RUN == 'true'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-dry-run
           path: windows/build/bin/CryptBridge.exe
           retention-days: 7
+
+      # Everything a release carries, in one folder, with the list of
+      # checksums. A dry run does this too, so that it is tested.
+      - name: Collect the release files and their checksums
+        run: |
+          $release = 'windows/build/bin/release'
+          $out = Join-Path $env:RUNNER_TEMP 'release-files'
+          New-Item -ItemType Directory $out -Force | Out-Null
+          Copy-Item windows/build/bin/CryptBridge.exe, linux/setup.sh, windows/internal/rescue/CryptBridge-Rescue.html $out
+          Get-ChildItem $release | Where-Object Name -ne 'release-notes.md' | Copy-Item -Destination $out
+          # The format of sha256sum: "<checksum>  <name>", checked with
+          # "sha256sum -c SHA256SUMS" (Linux) or by comparing with Get-FileHash.
+          $lines = Get-ChildItem $out | Sort-Object Name | ForEach-Object {
+              "{0}  {1}" -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Name
+          }
+          [IO.File]::WriteAllText((Join-Path $out 'SHA256SUMS'), (($lines -join "`n") + "`n"), [Text.UTF8Encoding]::new($false))
+          Write-Host ($lines -join "`n")
+          "RELEASE_FILES=$out" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+
+      # GitHub's signed statement that these files were built by this
+      # workflow from this commit. A release is not held up if GitHub cannot
+      # make it: the checksums and the release are there all the same.
+      - name: Attest where the files were built
+        if: env.DRY_RUN != 'true'
+        continue-on-error: true
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            ${{ env.RELEASE_FILES }}/CryptBridge.exe
+            ${{ env.RELEASE_FILES }}/setup.sh
+            ${{ env.RELEASE_FILES }}/CryptBridge-Rescue.html
+            ${{ env.RELEASE_FILES }}/SHA256SUMS
 
       - name: Publish the release
         if: env.DRY_RUN != 'true'
@@ -205,12 +253,12 @@ jobs:
           } else {
               $footer += "`n`n💜 Happy with CryptBridge? A ⭐ on [GitHub]($repo) is the easiest way to let me know, and it helps CryptBridge qualify for free code signing, so the Windows warning goes away for everyone. Or [tell me what you use it for]($repo/issues/new)."
           }
+          $footer += "`n`nSHA256SUMS lists the checksums of all files of this release. Where the files were built can be checked with ``gh attestation verify <file> --repo $env:GITHUB_REPOSITORY``."
           $text = [IO.File]::ReadAllText("$release/release-notes.md") + "`n" +
               [IO.File]::ReadAllText(".github/release-notes/$env:VERSION.md").TrimEnd() + "`n`n---`n`n$footer`n"
           [IO.File]::WriteAllText($notes, $text, [Text.UTF8Encoding]::new($false))
 
-          $files = @('windows/build/bin/CryptBridge.exe', 'linux/setup.sh')
-          $files += Get-ChildItem $release | Where-Object Name -ne 'release-notes.md' | ForEach-Object FullName
+          $files = Get-ChildItem $env:RELEASE_FILES | ForEach-Object FullName
           # Pushed tag: it stays where it is. Started by hand: the tag is
           # made on the commit that was just built.
           gh release create $env:TAG --target $env:GITHUB_SHA --title "CryptBridge $env:VERSION" --notes-file $notes @files

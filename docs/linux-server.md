@@ -53,7 +53,7 @@ Debian 12 and 13 as well (not tested there yet), with or without a desktop.
 ## Setup
 
 ```bash
-curl -fsSLO https://raw.githubusercontent.com/burnersen/CryptBridge/main/linux/setup.sh
+curl -fsSLO https://github.com/burnersen/CryptBridge/releases/latest/download/setup.sh
 sudo bash setup.sh
 ```
 

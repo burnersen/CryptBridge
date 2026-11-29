@@ -55,6 +55,15 @@ What CryptBridge does on the network, and only for that:
   it from rclone's own servers (downloads.rclone.org, GitHub), or from the
   backup copy in this project's releases, and checks it against a checksum
   built into CryptBridge.
+- **WinFsp download:** only when you click *Install WinFsp*, CryptBridge
+  downloads the WinFsp installer from WinFsp's release on GitHub, or from the
+  backup copy in this project's releases, and checks it against a checksum
+  built into CryptBridge.
+- **Looking for new versions** (off unless you say yes): once a day,
+  CryptBridge asks GitHub for the address of this project's latest release,
+  which ends in its version number. The request carries the CryptBridge
+  version you run and nothing about you or your vaults. A newer version is
+  shown in the window; nothing is downloaded or installed by itself.
 - **LAN access** (off unless you turn it on): shares the connected drives
   with devices in your home network over WebDAV, protected by user name and
   password. See [LAN access](docs/lan-access.md).
@@ -63,7 +72,8 @@ Like any network request, these reveal your IP address to the server asked.
 Your vault passwords and keys are never sent anywhere: they leave your PC
 only if you pass them on yourself (the emergency sheet, or the encrypted
 transfer block you copy to your own Linux server). There is no telemetry, no
-update check, no account with this project and no advertising.
+account with this project and no advertising, and no update check unless you
+turn it on.
 
 ## Changes to your system
 
@@ -75,7 +85,8 @@ and only does so when you ask for it:
 - **LAN access:** one Windows firewall rule `CryptBridge LAN access (WebDAV)`,
   added with your permission (Windows asks) and removed when you turn both
   accesses off.
-- **WinFsp** is installed by you, from its official site.
+- **WinFsp** is installed by you, from its official site, or by its own
+  installer when you click *Install WinFsp* (Windows asks for permission).
 
 ## Installing and uninstalling
 
@@ -97,7 +108,11 @@ removed with `sudo cryptbridge uninstall`, see
 
 - **Signature:** right-click `CryptBridge.exe` > *Properties* > *Digital
   Signatures*. A signed release shows *SignPath Foundation*.
-- **Checksums:** every release run lists the SHA-256 of each file in its log.
+- **Checksums:** every release carries the file `SHA256SUMS` with the
+  SHA-256 of each of its files, and the release run lists them in its log.
+- **Where it was built:** GitHub attests that the files of a release were
+  built by this repository's release workflow:
+  `gh attestation verify CryptBridge.exe --repo burnersen/CryptBridge`.
 
 ## Reporting a problem
 

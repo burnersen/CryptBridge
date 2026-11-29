@@ -4,6 +4,11 @@
 # does not work, it publishes nothing and opens an issue instead.
 # Logic: .github/guard/guard.sh. Settings for this repo: the env block below.
 # Started by hand with "dry run", it shows what it would do and changes nothing.
+#
+# It takes as little as it can from outside: a module is raised to the
+# version that fixes its flaw, not to whatever is newest that day; the
+# scanner has a fixed version (GUARD_GOVULNCHECK); and the actions are pinned
+# to a commit, which cannot be moved to other code as a tag can.
 name: Security guard
 
 on:
@@ -47,6 +52,7 @@ jobs:
       GUARD_NOTES: '.github/release-notes/{V}.md'
       GUARD_RELEASE: 'dry_run=false'
       GUARD_LANG: en
+      GUARD_GOVULNCHECK: 'v1.10.0'
       GUARD_VERSION_SPOTS: |
         VERSION|.
         windows/wails.json|"productVersion"
@@ -62,15 +68,15 @@ jobs:
         - `CryptBridge.exe`: Windows 11 (64-bit), needs [WinFsp](https://winfsp.dev/rel/)
         - `setup.sh`: Linux server (Ubuntu / Debian)
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       # The newest Go, used for the update.
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
         with:
           go-version: stable
           cache: false
       - run: echo "GUARD_STABLE_GOROOT=$(go env GOROOT)" >> "$GITHUB_ENV"
       # The Go the program ships with now, used for the scan.
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
         with:
           go-version-file: windows/go.mod
           cache: false

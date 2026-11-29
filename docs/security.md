@@ -51,8 +51,15 @@ How CryptBridge protects your files, what it cannot do for you, and what only yo
   appears by itself as soon as the cloud can be reached again.
 - **Sign-ins stay fresh.** Some clouds (Microsoft above all) hand out a new sign-in every time the old
   one is renewed. CryptBridge keeps the new one, so you do not have to sign in again every few months.
-- **No lock-in.** The emergency sheet lists the plain rclone commands that open the vault without
-  CryptBridge. The source code is open, and rclone is a free tool of its own.
+- **No lock-in.** The [rescue file](../README.md#-your-way-back-without-cryptbridge), one web page, opens
+  a vault in a browser without CryptBridge and without rclone, and the emergency sheet lists the plain
+  rclone commands as a second way. The source code is open, and rclone is a free tool of its own.
+- **Only the real rclone gets your keys.** rclone receives your sign-ins and vault keys, so CryptBridge
+  starts `rclone.exe` only if it is exactly the official file of the tested version, recognised by its
+  SHA-256 before every start. A file that is merely called `rclone.exe`, in the download folder or on the
+  PATH, is never run. The WinFsp installer CryptBridge can download is checked the same way.
+- **The LAN access stays at home.** While Windows counts every connected network as public, the access
+  pauses, whatever the firewall is set to.
 - **The streaming server cannot delete anything.** Its access is read-only, and repeated wrong passwords
   are blocked by fail2ban. See [Linux server](linux-server.md#what-the-setup-does).
 
@@ -76,6 +83,10 @@ back by itself the next time the drive connects.
 Windows itself remembers recently opened file names and preview pictures, and deleted files can be
 recovered from an unencrypted disk. Turn on **BitLocker** for the disk with the cache folder, and lock
 Windows when you leave the PC. Everything about the app lock: [Windows program](windows-app.md#app-lock-recommended).
+
+## Reporting a security problem
+
+Please report it in confidence, not in a public issue: see the [security policy](../SECURITY.md).
 
 ## No warranty
 

@@ -48,7 +48,10 @@ func TestRcloneRevealsWhatObscureWrote(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		out, err := exec.Command(exe, "reveal", obscured).Output()
+		// "--": the obscured text may start with a "-", which rclone would
+		// otherwise read as an option. (On the sheet it stands behind
+		// "password=", where that cannot happen.)
+		out, err := exec.Command(exe, "reveal", "--", obscured).Output()
 		if err != nil {
 			t.Fatalf("rclone reveal %q: %v", obscured, err)
 		}

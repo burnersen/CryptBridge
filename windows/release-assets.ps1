@@ -146,7 +146,8 @@ function Write-ReleaseNotes([string]$rcloneVersion, [string]$winFspTag) {
     $winFspSource = "https://github.com/winfsp/winfsp/tree/$winFspTag"
     # Each line in parentheses: the comma binds more strongly than "+".
     $lines = @(
-        'You only need CryptBridge.exe. Everything else is an optional backup.',
+        ('You only need CryptBridge.exe. CryptBridge-Rescue.html opens a vault in a web browser without ' +
+            'CryptBridge: keep a copy with your backups. Everything else is an optional backup.'),
         '',
         'Backup copies, unchanged originals:',
         '',
