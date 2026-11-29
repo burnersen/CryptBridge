@@ -25,6 +25,7 @@ import (
 	"github.com/burnersen/CryptBridge/windows/internal/rcd"
 	"github.com/burnersen/CryptBridge/windows/internal/settings"
 	"github.com/burnersen/CryptBridge/windows/internal/tuning"
+	"github.com/burnersen/CryptBridge/windows/internal/update"
 )
 
 const (
@@ -96,6 +97,8 @@ type Snapshot struct {
 	Locked            bool              `json:"locked"`          // the app password is needed first
 	UnlockConnects    []string          `json:"unlockConnects"`  // letters of the drives that connect after unlocking
 	LAN               LANStatus         `json:"lan"`
+	UpdateCheck       string            `json:"updateCheck"` // "on", "off", or "" while the user was not asked
+	Update            *update.Release   `json:"update"`      // a newer CryptBridge, if the check found one
 }
 
 // RcloneUpdate is the progress of downloading the rclone version this
@@ -157,6 +160,8 @@ type Engine struct {
 	lan       lanRuntime                 // the LAN server (see lan.go)
 	net       netGuard                   // the networks this PC is in (see lan.go)
 	listeners []func(Snapshot)
+
+	updates updateWatch // the look for a newer CryptBridge (see updates.go)
 
 	// The download replacing an older rclone, guarded by mu; nil otherwise.
 	rcloneUpdate *RcloneUpdate
@@ -224,6 +229,8 @@ func (e *Engine) snapshotLocked() Snapshot {
 		Locked:            e.locked,
 		UnlockConnects:    []string{},
 		LAN:               e.lanStatusLocked(),
+		UpdateCheck:       s.UpdateCheck,
+		Update:            e.updates.found, // replaced, never changed: safe to share
 	}
 	for _, a := range s.Accounts {
 		snap.Accounts = append(snap.Accounts, e.accountSnapshotLocked(a, s))
@@ -588,6 +595,7 @@ func (e *Engine) monitor(ctx context.Context) {
 			return
 		case <-ticker.C:
 		}
+		e.watchForUpdate(ctx)
 		e.checkOnce(ctx)
 	}
 }

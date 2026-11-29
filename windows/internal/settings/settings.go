@@ -147,6 +147,11 @@ type Vault struct {
 	LastSize    *SizeRecord  `json:"lastSize,omitempty"`
 	Config      vault.Config `json:"config"` // location and keys: protected by the app lock
 
+	// SheetConfirmed: the user has said (or shown by typing the keys from
+	// it) that the emergency sheet of this vault is printed or written down.
+	// Until then CryptBridge reminds: the sheet is the only way back.
+	SheetConfirmed bool `json:"sheetConfirmed,omitempty"`
+
 	// What the vault is used for decides how its drive reads, caches and
 	// uploads. Only cloud vaults have a profile; none means tuning.Films.
 	Profile string        `json:"profile,omitempty"`
@@ -270,7 +275,17 @@ type Settings struct {
 	LAN           LAN       `json:"lan"`
 	Uploads       Uploads   `json:"uploads"`
 	BufferSize    string    `json:"bufferSize"` // rclone's memory buffer per open file, for all drives
+	// UpdateCheck: whether CryptBridge may ask GitHub once a day for a newer
+	// version (UpdateCheckOn, UpdateCheckOff). Empty: the user was not
+	// asked yet, and nothing is asked.
+	UpdateCheck string `json:"updateCheck,omitempty"`
 }
+
+// The user's answer to the question about the update check.
+const (
+	UpdateCheckOn  = "on"
+	UpdateCheckOff = "off"
+)
 
 // Clone returns a copy that can be changed without changing s: the account
 // and vault lists are copied, not shared.

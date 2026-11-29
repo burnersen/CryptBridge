@@ -490,6 +490,24 @@ func (a *App) SetAutostart(enabled bool) error {
 	return setAutostart(enabled)
 }
 
+// SetUpdateCheck stores whether CryptBridge may ask GitHub once a day for a
+// newer version. It only ever shows a note; nothing is downloaded.
+func (a *App) SetUpdateCheck(enabled bool) error {
+	return a.core.SetUpdateCheck(enabled)
+}
+
+// ConfirmSheet remembers that the emergency sheet of a vault is printed or
+// its keys are written down.
+func (a *App) ConfirmSheet(id string) error {
+	return a.core.ConfirmSheet(id)
+}
+
+// TestSheet tells whether a password and a salt typed from a printed
+// emergency sheet are the keys of the vault.
+func (a *App) TestSheet(id, password, salt string) (engine.SheetTest, error) {
+	return a.core.TestSheet(id, password, salt)
+}
+
 // OpenWinFspDownload opens the official WinFsp download page.
 func (a *App) OpenWinFspDownload() {
 	runtime.BrowserOpenURL(a.ctx, prereq.WinFspDownloadURL)

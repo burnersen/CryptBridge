@@ -83,6 +83,9 @@ type VaultSnapshot struct {
 	OtherFolder bool                 `json:"otherFolder"` // see Engine.UseFolder
 	Profile     string               `json:"profile"`     // cloud vaults: what the vault is used for, see package tuning
 	Tuning      tuning.Values        `json:"tuning"`      // cloud vaults: the values of the profile
+	// SheetConfirmed: the emergency sheet is printed or written down (see
+	// Engine.ConfirmSheet). The window reminds until then.
+	SheetConfirmed bool `json:"sheetConfirmed"`
 }
 
 // runtimeLocked returns the runtime state of a vault; the caller holds mu.
@@ -131,6 +134,8 @@ func (e *Engine) vaultSnapshotLocked(v settings.Vault) VaultSnapshot {
 		OtherFolder: rt.otherFolder,
 		Profile:     profileOf(v),
 		Tuning:      v.Tuning(),
+
+		SheetConfirmed: v.SheetConfirmed,
 	}
 	if snap.Drive.Transfers == nil {
 		snap.Drive.Transfers = []drive.Transfer{}

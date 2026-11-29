@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/burnersen/CryptBridge/windows/internal/pcloud"
+	"github.com/burnersen/CryptBridge/windows/internal/rescue"
 	"github.com/burnersen/CryptBridge/windows/internal/settings"
 	"github.com/burnersen/CryptBridge/windows/internal/transfer"
 	"github.com/burnersen/CryptBridge/windows/internal/vault"
@@ -204,4 +205,44 @@ func (a *App) InstallWinFsp() (string, error) {
 			runtime.EventsEmit(a.ctx, "winfsp-progress", int(done*100/total))
 		}
 	})
+}
+
+// SaveRescueFile lets the user save CryptBridge-Rescue.html: one file that
+// opens a vault in any web browser, without CryptBridge and without rclone,
+// with the keys from the emergency sheet. It holds no keys and nothing
+// about the user, so it needs no app password. For a vault on this PC or a
+// USB drive (id), the dialog starts next to the vault folder, where a
+// backup of the vault would take the file along. It returns the chosen
+// path, "" if the user cancelled.
+func (a *App) SaveRescueFile(id string) (string, error) {
+	options := runtime.SaveDialogOptions{
+		Title:           "Save the rescue file",
+		DefaultFilename: rescue.FileName,
+		Filters:         []runtime.FileFilter{{DisplayName: "Web page (*.html)", Pattern: "*.html"}},
+	}
+	if v, err := a.core.VaultSecrets(id); err == nil && v.Kind == settings.KindLocal {
+		if parent := filepath.Dir(filepath.Clean(v.Config.Path)); dirExists(parent) {
+			options.DefaultDirectory = parent
+		}
+	}
+	path, err := runtime.SaveFileDialog(a.ctx, options)
+	if err != nil || path == "" {
+		return "", err
+	}
+	for _, folder := range a.core.LocalVaultFolders() {
+		if rescue.Inside(path, folder) {
+			return "", fmt.Errorf("%s is a vault folder, which holds locked files only. Save the rescue file next to it, "+
+				"not inside it", folder)
+		}
+	}
+	if err := os.WriteFile(path, rescue.Page(), 0o644); err != nil {
+		return "", fmt.Errorf("save the rescue file: %w", err)
+	}
+	return path, nil
+}
+
+// dirExists reports whether path is a folder that is there now.
+func dirExists(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.IsDir()
 }

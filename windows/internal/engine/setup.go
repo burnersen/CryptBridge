@@ -532,6 +532,20 @@ func (e *Engine) VaultSecrets(id string) (settings.Vault, error) {
 	return v, nil
 }
 
+// LocalVaultFolders lists the folders of the vaults on this PC or a drive
+// plugged into it; none while CryptBridge is locked.
+func (e *Engine) LocalVaultFolders() []string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	var folders []string
+	for _, v := range e.settings.Vaults {
+		if v.Kind == settings.KindLocal && v.Config.Path != "" {
+			folders = append(folders, filepath.Clean(v.Config.Path))
+		}
+	}
+	return folders
+}
+
 // Options are the settings the user can change on the Settings page.
 type Options struct {
 	CacheDir          string  `json:"cacheDir"`
