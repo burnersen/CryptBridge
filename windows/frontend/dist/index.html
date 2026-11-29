@@ -8,6 +8,10 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <!-- The window loads its own files only: no script, style, picture or
+       connection from anywhere else, and no script written into the page.
+       A second line of defence; app.js sets every text with textContent. -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'">
   <title>CryptBridge</title>
   <link rel="stylesheet" href="style.css">
 </head>
@@ -53,11 +57,36 @@
           <button id="btn-decline-lock">Not now</button>
         </div>
       </div>
+      <div class="notice good hidden" id="update-available">
+        <strong id="update-title"></strong>
+        <span>Replace CryptBridge.exe with the new one; your settings and vaults stay. The release page says what changed.</span>
+        <div class="row">
+          <button class="primary" id="btn-update-open">Open the download page</button>
+        </div>
+      </div>
+      <div class="notice info hidden" id="update-offer">
+        <strong>May CryptBridge look for new versions?</strong> Once a day it would ask GitHub for the number of the
+        latest version and tell you here when there is a newer one, for example a security update. Nothing is
+        downloaded or installed by itself, and nothing about you or your vaults is sent. You can change this on the
+        Settings tab at any time.
+        <div class="row">
+          <button class="primary" id="btn-update-yes">Yes, look for new versions</button>
+          <button id="btn-update-no">No</button>
+        </div>
+      </div>
+      <!-- Vaults whose emergency sheet is not confirmed yet (filled by app.js). -->
+      <div class="notice warn hidden" id="sheet-reminder"></div>
       <div class="notice info hidden" id="lan-notice"></div>
       <div class="notice warn hidden" id="winfsp-missing">
         WinFsp is not installed. It lets Windows show a vault as a drive letter.
-        <button class="link" id="winfsp-download">Download WinFsp</button>
-        — install it, then click Connect.
+        <div class="row">
+          <button class="primary" id="btn-install-winfsp">Install WinFsp</button>
+          <button class="link" id="winfsp-download">or download it yourself</button>
+        </div>
+        <span class="muted">CryptBridge downloads the installer from WinFsp's own release on GitHub, checks it against
+          a checksum built into CryptBridge and starts it. Windows asks for your permission.</span>
+        <div class="bar hidden" id="winfsp-bar"><div class="bar-fill" id="winfsp-fill"></div></div>
+        <div class="notice hidden" id="winfsp-result"></div>
       </div>
       <div class="notice warn hidden" id="rclone-missing">
         The rclone version CryptBridge is tested with was not found on this PC.
@@ -487,10 +516,43 @@
             </div>
 
             <div class="card">
-              <h2>Emergency sheet</h2>
-              <p class="muted">A page with everything needed to open this vault — even without CryptBridge.
-                Print it and keep it like a house key. It is not saved anywhere by CryptBridge.</p>
-              <button id="btn-sheet">Show emergency sheet</button>
+              <h2>Emergency sheet and rescue file</h2>
+              <p class="muted">The <strong>emergency sheet</strong> is a page with everything needed to open this
+                vault — even without CryptBridge. Print it and keep it like a house key. It is not saved anywhere
+                by CryptBridge.</p>
+              <div class="notice warn hidden" id="v-sheet-reminder">You have not confirmed yet that the emergency
+                sheet of this vault is printed or its keys are written down. Without them, a lost or broken PC
+                means lost files.</div>
+              <div class="row">
+                <button id="btn-sheet">Show emergency sheet</button>
+                <button id="btn-sheet-test">Test my emergency sheet</button>
+              </div>
+              <div class="hidden" id="sheet-test">
+                <p class="hint">Type the password and the salt from your printed sheet. CryptBridge tells you
+                  whether they are the keys of this vault, so a printing or writing mistake shows now and not on
+                  the day you need the sheet.</p>
+                <div class="field">
+                  <label for="st-password">Password, as printed</label>
+                  <input id="st-password" type="text" spellcheck="false" autocomplete="off">
+                </div>
+                <div class="field">
+                  <label for="st-salt">Salt (password 2), as printed; empty if the sheet says (none)</label>
+                  <input id="st-salt" type="text" spellcheck="false" autocomplete="off">
+                </div>
+                <div class="row">
+                  <button class="primary" id="btn-sheet-test-check">Check</button>
+                  <button id="btn-sheet-test-close">Close</button>
+                </div>
+              </div>
+              <div class="notice hidden" id="v-sheet-result"></div>
+              <p class="muted">The <strong>rescue file</strong> <span class="mono">CryptBridge-Rescue.html</span>
+                opens a vault in any web browser, without CryptBridge and without rclone: choose the vault folder,
+                type password and salt from the emergency sheet, save the files. It holds no keys. Keep a copy
+                with your backups<span id="v-rescue-local"> — for this vault, best right next to its folder</span>.</p>
+              <div class="row">
+                <button id="btn-rescue">Save the rescue file</button>
+                <span class="muted" id="v-rescue-result"></span>
+              </div>
             </div>
 
             <div class="card danger">
@@ -697,7 +759,10 @@
         <h2>Behaviour</h2>
         <label class="check"><input id="opt-autostart" type="checkbox"> Start CryptBridge with Windows</label>
         <label class="check"><input id="opt-autoreconnect" type="checkbox"> Reconnect automatically after a problem</label>
-        <p class="hint">Whether a drive connects when CryptBridge starts is set for each vault on its page.</p>
+        <label class="check"><input id="opt-updatecheck" type="checkbox"> Look for new versions of CryptBridge once a day</label>
+        <p class="hint">Whether a drive connects when CryptBridge starts is set for each vault on its page. Looking
+          for new versions is one question to GitHub for the number of the latest version; a newer one is shown on
+          the Status tab. Nothing is downloaded or installed by itself.</p>
       </div>
       <div class="row">
         <button class="primary" id="btn-save-settings">Save settings</button>
@@ -964,6 +1029,8 @@
   <!-- Emergency sheet: filled by app.js only when shown, removed when closed. -->
   <div id="sheet" class="hidden">
     <div class="sheet-actions no-print">
+      <span class="sheet-confirmed hidden" id="sheet-confirmed">Confirmed: printed or written down.</span>
+      <button id="btn-sheet-confirm">I have printed it or written the keys down</button>
       <button class="primary" id="btn-sheet-print">Print</button>
       <button id="btn-sheet-close">Close</button>
     </div>
@@ -986,6 +1053,7 @@
       <h2>Opening the vault again</h2>
       <ol>
         <li id="s-with-cryptbridge"></li>
+        <li id="s-rescue"></li>
         <li><strong>With rclone alone</strong> (any computer, <span class="mono">rclone.org</span>):
           <pre id="s-rclone"></pre></li>
       </ol>
