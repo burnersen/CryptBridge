@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -69,6 +70,54 @@ func (e *Engine) InstallRclone(ctx context.Context, progress prereq.Progress) er
 	}
 	e.settleLocked(ctx, true)
 	return nil
+}
+
+// InstallWinFsp downloads the WinFsp installer (checked against the
+// checksum built in), starts it and waits until the user is through with
+// it. Windows asks for permission, and the installer shows its own window.
+// Afterwards the drives that connect on start get their chance. It returns
+// a note for the user, "" if there is nothing to say.
+func (e *Engine) InstallWinFsp(ctx context.Context, progress prereq.Progress) (string, error) {
+	if _, installed := prereq.WinFspInstalled(); installed {
+		e.noteWinFsp(ctx)
+		return "", nil
+	}
+	installer, err := prereq.DownloadWinFsp(ctx, e.paths.BinDir, e.version, progress)
+	if err != nil {
+		return "", fmt.Errorf("%v. You can also install WinFsp yourself from %s", err, prereq.WinFspDownloadURL)
+	}
+	// No lock is held while the installer's window is open: the user may
+	// take minutes, and everything else must keep working.
+	restart, err := prereq.RunWinFspInstaller(installer)
+	if err != nil {
+		return "", err
+	}
+	_ = os.Remove(installer)
+	if _, installed := prereq.WinFspInstalled(); !installed {
+		return "", errors.New("the installer ended, but WinFsp is not there. Please start it again and let it finish")
+	}
+	e.noteWinFsp(ctx)
+	if restart {
+		return "WinFsp is installed. Windows asks for a restart before the drives can appear.", nil
+	}
+	return "", nil
+}
+
+// noteWinFsp records that WinFsp is installed now and connects the drives
+// that were waiting for it.
+func (e *Engine) noteWinFsp(ctx context.Context) {
+	e.actionMu.Lock()
+	defer e.actionMu.Unlock()
+	e.mu.Lock()
+	had := e.winFsp
+	e.winFsp = true
+	ready := e.phase == PhaseReady && !e.locked
+	e.mu.Unlock()
+	if had || !ready {
+		e.publish()
+		return
+	}
+	e.settleLocked(ctx, true)
 }
 
 // Fingerprint returns the check code of a vault ("" if unknown).

@@ -10,7 +10,7 @@ lists the commands. Existing rclone crypt vaults work as well.
 
 CryptBridge does **not** build rclone or WinFsp into the program. [rclone](https://rclone.org)
 (MIT License) runs as a separate program. The Windows program and the Linux setup use exactly the tested
-rclone 1.75.2 and check every download against a checksum built into CryptBridge: from rclone.org first,
+rclone 1.76.0 and check every download against a checksum built into CryptBridge: from rclone.org first,
 then from rclone's release on GitHub, then from the copy kept with the CryptBridge release. After a
 CryptBridge update, the matching rclone is downloaded automatically. [WinFsp](https://winfsp.dev)
 (GPLv3 with FLOSS exception) is installed by you from its official site. WinFsp - Windows File System

@@ -29,7 +29,7 @@ vault.
   [CryptBridge release](https://github.com/burnersen/CryptBridge/releases) also keeps an unchanged copy of
   the WinFsp installer as a backup. The official page comes first; install the copy only if WinFsp is not
   installed yet.
-- rclone 1.75.2, the tool that does the locking. CryptBridge uses exactly this tested version. If it is
+- rclone 1.76.0, the tool that does the locking. CryptBridge uses exactly this tested version. If it is
   missing, CryptBridge downloads it for you from rclone.org (or from a copy of the same file on GitHub)
   and checks it against a checksum built into CryptBridge. After a CryptBridge update, the matching rclone
   is downloaded automatically.

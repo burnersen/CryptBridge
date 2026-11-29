@@ -76,7 +76,7 @@ drive such as `Z:`. Copy files in, open them, play films, delete them, just as o
 ## 🚀 Quick start
 
 **You need** Windows 11 (64-bit) and [WinFsp](https://winfsp.dev/rel/), a free helper that lets Windows
-show a vault as a drive. rclone does the locking: CryptBridge uses exactly the tested rclone 1.75.2. If it
+show a vault as a drive. rclone does the locking: CryptBridge uses exactly the tested rclone 1.76.0. If it
 is missing, CryptBridge downloads it for you and checks it against a checksum built into CryptBridge.
 After a CryptBridge update, the matching rclone is downloaded by itself.
 
@@ -274,7 +274,7 @@ open the vault.
 ### rclone and WinFsp
 
 CryptBridge does **not** build rclone or WinFsp into the program. [rclone](https://rclone.org)
-(MIT License) runs as a separate program. CryptBridge uses exactly the tested rclone 1.75.2 and checks it
+(MIT License) runs as a separate program. CryptBridge uses exactly the tested rclone 1.76.0 and checks it
 against a checksum built into CryptBridge. After a CryptBridge update, the matching rclone is downloaded
 automatically. [WinFsp](https://winfsp.dev) (GPLv3 with FLOSS exception) is installed by you from its
 official site. WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos,
