@@ -268,6 +268,22 @@ What a web player can do on the server:
 - **Cut and convert** with ffmpeg on the server, one job at a time: keep or remove parts of a film
   without re-encoding (the result is saved as `NAME-cut.mp4` or `.mkv`, the original optionally goes to
   the trash), or turn an MKV into an MP4 (video copied, audio converted only if the browser needs it).
+- **Load a video from the internet** (administrators): *Load from the internet* in a folder, paste the
+  address of a video file or of a page of a video portal. The server loads it into its work folder, as a
+  job like cutting, so the browser can be closed meanwhile. Only a file of at least 5 MB that ffprobe
+  reads as video or sound reaches the vault; anything else is deleted at once, nothing half is left. Pages
+  of portals are loaded with [yt-dlp](https://github.com/yt-dlp/yt-dlp) (best as MP4 with H.264, which
+  plays on the iPhone and the Apple TV). Videos with copy protection (DRM) cannot be loaded.
+- **Portal logins** (administrators): for videos you only see when logged in, save the portal's cookies
+  as `cookies.txt` in the web player (*Menu > Portal logins*); vault-player's browser extension makes the
+  file with one click. They stay on this server in `/etc/cryptbridge/player-logins`, readable only by the
+  player service, and go to the downloads only.
+- **Jobs** stay in the list until you remove them (one, or all finished ones), at most 7 days.
+
+yt-dlp and Deno (which yt-dlp needs for YouTube) are installed with the player service into
+`/usr/local/lib/cryptbridge/tools`, for the player only. yt-dlp is the newest release, used only if its
+checksum list is **signed by the yt-dlp release key**; a timer looks for a new one once a day
+(sites change often). Deno is pinned by version and checksum. By hand: `sudo cryptbridge player tools`.
 
 How it stays safe:
 
@@ -282,6 +298,8 @@ How it stays safe:
 - The player service (`cryptbridge-player.service`) listens on this server only, runs as your desktop
   user and sees only `~/CryptBridge`, never anything outside a vault (not even through links).
 - Nothing is ever deleted at once, only moved to the trash. A move between two vaults is refused.
+- Loading from the internet refuses addresses in the own network (localhost, 10.x, 192.168.x and so
+  on), also after a redirect, so a link cannot reach services of this server or of your home network.
 - `sudo cryptbridge player remove ADDRESS` ends a pairing: its passes stop working at once.
 
 ## Ports 80 and 443 for a website

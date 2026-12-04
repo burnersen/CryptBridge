@@ -111,9 +111,26 @@ readonly PLAYER_FILE="$ROOT/usr/local/lib/cryptbridge/player.py"
 readonly PLAYER_UNIT="$UNIT_DIR/cryptbridge-player.service"
 readonly PLAYER_CONF="$CONF_DIR/player.json"
 readonly PLAYER_WORK_DIR="$CACHE_DIR/player-work"
+# Logins (cookies) for video portals, saved by an administrator of a web
+# player: only the service user (and root) can read them.
+readonly PLAYER_LOGINS_DIR="$CONF_DIR/player-logins"
+# yt-dlp (loads videos from portals) and Deno (which yt-dlp needs for
+# YouTube), only for the player service. yt-dlp must be new, sites change
+# often: the newest release, used only if its checksum list is signed by
+# the yt-dlp release key below (a timer looks once a day). Deno is pinned
+# by version and SHA-256.
+readonly PLAYER_TOOLS_DIR="$ROOT/usr/local/lib/cryptbridge/tools"
+readonly PLAYER_DENO_DIR="$CACHE_DIR/player-deno"
+readonly PLAYER_TOOLS_UNIT="$UNIT_DIR/cryptbridge-player-tools.service"
+readonly PLAYER_TOOLS_TIMER="$UNIT_DIR/cryptbridge-player-tools.timer"
+readonly YTDLP_RELEASE="https://github.com/yt-dlp/yt-dlp/releases/latest/download"
+readonly YTDLP_KEY_FINGERPRINT="AC0CBBE6848D6A873464AF4E57CF65933B5A7581"
+readonly DENO_VERSION="2.9.8"
+readonly DENO_SHA256_X86_64="e890975bc2549807bbcc0b584ffafda72cc7c93349dd99c80483dd784f6c4609"
+readonly DENO_SHA256_AARCH64="d49596c20b9788cf8f5d8ddf644103d4bde56ed239753f0bdb92ba9361d51905"
 readonly PLAYER_ADDR="127.0.0.1:8091"
 readonly PLAYER_PATH="/.player"
-readonly PLAYER_PACKAGES="python3 ffmpeg"
+readonly PLAYER_PACKAGES="python3 ffmpeg gnupg"
 readonly PLAYER_CODE_PREFIX="cbplayer1."
 readonly PLAYER_TRASH_DAYS=30 # the same as TRASH_DAYS in player.py
 # The web player itself on this server ("sudo cryptbridge player web"):
@@ -1714,6 +1731,7 @@ write_units() {
 	elif [[ -f "$PLAYER_UNIT" ]]; then
 		systemctl disable --now cryptbridge-player.service >>"$LOG_FILE" 2>&1 || true
 		rm -f "$PLAYER_UNIT"
+		remove_player_tools
 	fi
 	local id
 	for id in $(vault_ids); do
@@ -2311,6 +2329,7 @@ install_player() {
 		wait_for "Player service answering" 30 player_answers
 	else
 		systemctl disable --now cryptbridge-player.service >>"$LOG_FILE" 2>&1 || true
+		remove_player_tools
 	fi
 	if grep -qs "^$MARKER" "$CADDYFILE"; then
 		write_caddyfile
@@ -2336,6 +2355,8 @@ write_player_files() {
 	write_player_program >"$PLAYER_FILE"
 	chmod 0644 "$PLAYER_FILE"
 	install -d -m 0700 -o "$CB_USER" -g "$CB_GROUP" "$PLAYER_WORK_DIR"
+	install -d -m 0700 -o "$CB_USER" -g "$CB_GROUP" "$PLAYER_LOGINS_DIR"
+	install -d -m 0700 -o "$CB_USER" -g "$CB_GROUP" "$PLAYER_DENO_DIR"
 	[[ -s "$PLAYER_CONF" ]] || write_player_conf '.'
 	chown "root:$CB_GROUP" "$PLAYER_CONF"
 	chmod 0640 "$PLAYER_CONF"
@@ -2353,11 +2374,15 @@ Group=$CB_GROUP
 # Serves the mounted folders like WebDAV does, only to signed requests of a
 # paired web player. Listens on this server only; Caddy passes
 # https://$CB_ADDRESS$PLAYER_PATH/ to it.
+# yt-dlp and Deno come from the tools folder first (see install_player_tools).
+Environment=PATH=$PLAYER_TOOLS_DIR:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=DENO_DIR=$PLAYER_DENO_DIR
 ExecStart=/usr/bin/python3 $PLAYER_FILE serve \\
   --root "$CB_MOUNT_DIR" \\
   --addr $PLAYER_ADDR \\
   --config $PLAYER_CONF \\
-  --work $PLAYER_WORK_DIR
+  --work $PLAYER_WORK_DIR \\
+  --logins $PLAYER_LOGINS_DIR
 Restart=always
 RestartSec=5
 NoNewPrivileges=yes
@@ -2370,6 +2395,153 @@ WantedBy=multi-user.target
 EOF
 	chmod 0644 "$PLAYER_UNIT"
 	systemctl daemon-reload
+	install_player_tools
+}
+
+# remove_player_tools — yt-dlp, Deno and their timer go with the web players.
+remove_player_tools() {
+	systemctl disable --now cryptbridge-player-tools.timer >>"$LOG_FILE" 2>&1 || true
+	rm -f "$PLAYER_TOOLS_UNIT" "$PLAYER_TOOLS_TIMER"
+	rm -rf "$PLAYER_TOOLS_DIR" "$PLAYER_DENO_DIR"
+}
+
+# install_player_tools — yt-dlp (the newest, signed) and Deno (pinned), for
+# loading videos from portals, and the daily timer that keeps yt-dlp new.
+# A failed download only warns: loading video files from an address works
+# without them, and the yt-dlp that is there stays.
+install_player_tools() {
+	install -d -m 0755 "$PLAYER_TOOLS_DIR"
+	update_ytdlp || true
+	install_deno || true
+	cat >"$PLAYER_TOOLS_UNIT" <<EOF
+$MARKER
+[Unit]
+Description=CryptBridge: keep yt-dlp of the web players new (signed releases only)
+Documentation=https://github.com/burnersen/CryptBridge
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=$SELF_INSTALLED player tools
+EOF
+	cat >"$PLAYER_TOOLS_TIMER" <<EOF
+$MARKER
+[Unit]
+Description=CryptBridge: look for a new yt-dlp once a day
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=4h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+	chmod 0644 "$PLAYER_TOOLS_UNIT" "$PLAYER_TOOLS_TIMER"
+	systemctl daemon-reload
+	systemctl enable --now cryptbridge-player-tools.timer >>"$LOG_FILE" 2>&1 || warn "The daily yt-dlp update could not be switched on."
+}
+
+# ytdlp_key — the public key yt-dlp signs its releases with (fingerprint
+# YTDLP_KEY_FINGERPRINT, as published in yt-dlp's README).
+ytdlp_key() {
+	cat <<'KEY'
+-----BEGIN PGP PUBLIC KEY BLOCK-----
+
+mQINBGP78C4BEAD0rF9zjGPAt0thlt5C1ebzccAVX7Nb1v+eqQjk+WEZdTETVCg3
+WAM5ngArlHdm/fZqzUgO+pAYrB60GKeg7ffUDf+S0XFKEZdeRLYeAaqqKhSibVal
+DjvOBOztu3W607HLETQAqA7wTPuIt2WqmpL60NIcyr27LxqmgdN3mNvZ2iLO+bP0
+nKR/C+PgE9H4ytywDa12zMx6PmZCnVOOOu6XZEFmdUxxdQ9fFDqd9LcBKY2LDOcS
+Yo1saY0YWiZWHtzVoZu1kOzjnS5Fjq/yBHJLImDH7pNxHm7s/PnaurpmQFtDFruk
+t+2lhDnpKUmGr/I/3IHqH/X+9nPoS4uiqQ5HpblB8BK+4WfpaiEg75LnvuOPfZIP
+KYyXa/0A7QojMwgOrD88ozT+VCkKkkJ+ijXZ7gHNjmcBaUdKK7fDIEOYI63Lyc6Q
+WkGQTigFffSUXWHDCO9aXNhP3ejqFWgGMtCUsrbkcJkWuWY7q5ARy/05HbSM3K4D
+U9eqtnxmiV1WQ8nXuI9JgJQRvh5PTkny5LtxqzcmqvWO9TjHBbrs14BPEO9fcXxK
+L/CFBbzXDSvvAgArdqqlMoncQ/yicTlfL6qzJ8EKFiqW14QMTdAn6SuuZTodXCTi
+InwoT7WjjuFPKKdvfH1GP4bnqdzTnzLxCSDIEtfyfPsIX+9GI7Jkk/zZjQARAQAB
+tDdTaW1vbiBTYXdpY2tpICh5dC1kbHAgc2lnbmluZyBrZXkpIDxjb250YWN0QGdy
+dWI0ay54eXo+iQJOBBMBCgA4FiEErAy75oSNaoc0ZK9OV89lkztadYEFAmP78C4C
+GwMFCwkIBwIGFQoJCAsCBBYCAwECHgECF4AACgkQV89lkztadYEVqQ//cW7TxhXg
+7Xbh2EZQzXml0egn6j8QaV9KzGragMiShrlvTO2zXfLXqyizrFP4AspgjSn/4NrI
+8mluom+Yi+qr7DXT4BjQqIM9y3AjwZPdywe912Lxcw52NNoPZCm24I9T7ySc8lmR
+FQvZC0w4H/VTNj/2lgJ1dwMflpwvNRiWa5YzcFGlCUeDIPskLx9++AJE+xwU3LYm
+jQQsPBqpHHiTBEJzMLl+rfd9Fg4N+QNzpFkTDW3EPerLuvJniSBBwZthqxeAtw4M
+UiAXh6JvCc2hJkKCoygRfM281MeolvmsGNyQm+axlB0vyldiPP6BnaRgZlx+l6MU
+cPqgHblb7RW5j9lfr6OYL7SceBIHNv0CFrt1OnkGo/tVMwcs8LH3Ae4a7UJlIceL
+V54aRxSsZU7w4iX+PB79BWkEsQzwKrUuJVOeL4UDwWajp75OFaUqbS/slDDVXvK5
+OIeuth3mA/adjdvgjPxhRQjA3l69rRWIJDrqBSHldmRsnX6cvXTDy8wSXZgy51lP
+m4IVLHnCy9m4SaGGoAsfTZS0cC9FgjUIyTyrq9M67wOMpUxnuB0aRZgJE1DsI23E
+qdvcSNVlO+39xM/KPWUEh6b83wMn88QeW+DCVGWACQq5N3YdPnAJa50617fGbY6I
+gXIoRHXkDqe23PZ/jURYCv0sjVtjPoVC+bg=
+=bJkn
+-----END PGP PUBLIC KEY BLOCK-----
+KEY
+}
+
+# update_ytdlp — the newest yt-dlp, if it is newer than the one there and
+# its checksum list carries a valid signature of the yt-dlp release key.
+update_ytdlp() {
+	local tmp gpg_home want have new
+	tmp="$(mktemp -d)"
+	gpg_home="$tmp/gnupg"
+	install -d -m 0700 "$gpg_home"
+	if ! curl -fsSL --connect-timeout 30 --max-time 120 "$YTDLP_RELEASE/SHA2-256SUMS" -o "$tmp/sums" ||
+		! curl -fsSL --connect-timeout 30 --max-time 120 "$YTDLP_RELEASE/SHA2-256SUMS.sig" -o "$tmp/sums.sig"; then
+		rm -rf "$tmp"
+		warn "yt-dlp could not be downloaded. Video files load anyway; video portals need it (again: sudo cryptbridge player tools)"
+		return 1
+	fi
+	if ! command -v gpg >/dev/null || ! ytdlp_key | gpg --homedir "$gpg_home" --batch --quiet --import >>"$LOG_FILE" 2>&1 ||
+		! gpg --homedir "$gpg_home" --batch --status-fd 1 --verify "$tmp/sums.sig" "$tmp/sums" 2>>"$LOG_FILE" |
+		awk -v fpr="$YTDLP_KEY_FINGERPRINT" '$2 == "VALIDSIG" && $NF == fpr {ok = 1} END {exit !ok}'; then
+		rm -rf "$tmp"
+		warn "The yt-dlp release is not signed by the yt-dlp key (or gnupg is missing); it was not installed."
+		return 1
+	fi
+	want="$(awk '$2 == "yt-dlp" {print $1}' "$tmp/sums")"
+	have=""
+	[[ ! -f "$PLAYER_TOOLS_DIR/yt-dlp" ]] || have="$(sha256sum "$PLAYER_TOOLS_DIR/yt-dlp" | awk '{print $1}')"
+	if [[ -n "$want" && "$want" == "$have" ]]; then
+		rm -rf "$tmp"
+		info "yt-dlp is up to date"
+		return 0
+	fi
+	if ! curl -fsSL --connect-timeout 30 --max-time 300 "$YTDLP_RELEASE/yt-dlp" -o "$tmp/yt-dlp" ||
+		[[ ! "$want" =~ ^[0-9a-f]{64}$ || "$want" != "$(sha256sum "$tmp/yt-dlp" | awk '{print $1}')" ]]; then
+		rm -rf "$tmp"
+		warn "The download of yt-dlp does not match its signed checksum; the old one stays."
+		return 1
+	fi
+	install -m 0755 "$tmp/yt-dlp" "$PLAYER_TOOLS_DIR/yt-dlp.new"
+	mv -f "$PLAYER_TOOLS_DIR/yt-dlp.new" "$PLAYER_TOOLS_DIR/yt-dlp"
+	rm -rf "$tmp"
+	new="$("$PLAYER_TOOLS_DIR/yt-dlp" --version 2>/dev/null || echo '?')"
+	ok "yt-dlp $new installed (signed by the yt-dlp release key)"
+}
+
+# install_deno — Deno DENO_VERSION, which yt-dlp needs for YouTube, checked
+# against its pinned SHA-256. Only where it is missing or another version.
+install_deno() {
+	local tmp arch want
+	case "$(uname -m)" in
+	x86_64) arch="x86_64" want="$DENO_SHA256_X86_64" ;;
+	aarch64) arch="aarch64" want="$DENO_SHA256_AARCH64" ;;
+	*) return 0 ;;
+	esac
+	if [[ -x "$PLAYER_TOOLS_DIR/deno" ]] && "$PLAYER_TOOLS_DIR/deno" --version 2>/dev/null | grep -q "^deno $DENO_VERSION "; then
+		return 0
+	fi
+	tmp="$(mktemp -d)"
+	if curl -fsSL --connect-timeout 30 --max-time 600 \
+		"https://github.com/denoland/deno/releases/download/v$DENO_VERSION/deno-$arch-unknown-linux-gnu.zip" -o "$tmp/deno.zip" &&
+		[[ "$want" == "$(sha256sum "$tmp/deno.zip" | awk '{print $1}')" ]] && unzip -q -o "$tmp/deno.zip" deno -d "$tmp"; then
+		install -m 0755 "$tmp/deno" "$PLAYER_TOOLS_DIR/deno"
+		ok "Deno $DENO_VERSION installed (for YouTube in yt-dlp, checked against its checksum)"
+	else
+		warn "Deno could not be installed; YouTube may load fewer videos (again: sudo cryptbridge player tools)"
+	fi
+	rm -rf "$tmp"
 }
 
 player_answers() {
@@ -2429,6 +2601,15 @@ player_command() {
 		;;
 	remove) player_remove "${2:-}" ;;
 	admin) player_admin "${2:-}" "${3:-}" ;;
+	tools)
+		require_root player tools
+		load_settings
+		load_user
+		[[ "$CB_PLAYER" == "on" ]] || die "The web players are switched off. On:  sudo cryptbridge player on"
+		install -d -m 0755 "$PLAYER_TOOLS_DIR"
+		update_ytdlp
+		install_deno
+		;;
 	on | off) switch_player "$1" ;;
 	web)
 		case "${2:-}" in
@@ -2437,7 +2618,7 @@ player_command() {
 		*) die "Use:  sudo cryptbridge player web  (install or update), or:  sudo cryptbridge player web off" ;;
 		esac
 		;;
-	*) die "Unknown choice '$1'. Use: cryptbridge player (lists them), or: sudo cryptbridge player add | code ADDRESS | remove ADDRESS | admin ADDRESS on|off | on | off | web [off]" ;;
+	*) die "Unknown choice '$1'. Use: cryptbridge player (lists them), or: sudo cryptbridge player add | code ADDRESS | remove ADDRESS | admin ADDRESS on|off | on | off | web [off] | tools" ;;
 	esac
 }
 
@@ -2586,29 +2767,48 @@ write_player_program() {
 # GET  /v1/trash?vault=          admin: what is in the trash of a vault
 # POST /v1/op                   admin: mkdir, rename, move, trash, restore, delete
 # PUT  /v1/upload?path=&offset= admin: upload in parts, "&done=1" with the last
-# POST /v1/job                  admin: remux (MKV to MP4) or cut, lossless (ffmpeg)
+# POST /v1/job                  admin: remux (MKV to MP4) or cut, lossless (ffmpeg),
+#                               or fetch: load a video from an address into a folder
 # GET  /v1/jobs                 admin: the jobs and their progress
 # POST /v1/job/cancel           admin: stop a job
+# POST /v1/job/forget           admin: take finished jobs off the list
+# GET  /v1/logins               admin: the sites with saved logins (cookies)
+# POST /v1/logins               admin: save the cookies of a cookies.txt
+# POST /v1/logins/delete        admin: forget the logins of a site
 #
 # The token travels in "Authorization: Bearer TOKEN" or, where a browser
 # cannot set a header (<video src>), as "?t=TOKEN".
 #
-#   python3 player.py serve --root DIR --addr 127.0.0.1:8091 --config FILE --work DIR
+# A fetch loads the address into the work folder first: a video file
+# directly, a page of a video portal with yt-dlp (if installed). Only a
+# file of at least 5 MB that ffprobe reads as a video or sound reaches the
+# vault; anything else is deleted, nothing half is left behind. Addresses
+# in the own network (localhost, 10.x, 192.168.x ...) are refused, also
+# after a redirect. Logins for portals are the cookies of a cookies.txt,
+# kept in the logins folder (only the service user can read it) and given
+# to the download only.
+#
+#   python3 player.py serve --root DIR --addr 127.0.0.1:8091 --config FILE --work DIR [--logins DIR]
 
 import base64
 import hashlib
 import hmac
+import http.cookiejar
+import ipaddress
 import json
 import os
 import posixpath
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -2623,6 +2823,12 @@ MAX_JSON = 1024 * 1024
 MAX_TOKEN_PATHS = 200
 SUBTITLE = re.compile(r"\.(srt|vtt|ass)$", re.IGNORECASE)
 JOBS_KEPT = 30
+JOBS_DAYS = 7  # finished jobs leave the list by themselves after this
+FETCH_MIN = 5 * 1024 * 1024  # a smaller download did not work
+FETCH_URL_MAX = 4000
+FETCH_IDLE = 120  # seconds without data end a download
+LOGINS_MAX = 2 * 1024 * 1024
+FETCH_LOCAL = False  # tests only (--allow-local-fetch yes): load from 127.0.0.1
 NAME_MAX = 200
 
 MEDIA_TYPES = {
@@ -3024,6 +3230,180 @@ def output_format(name):
     return {".mkv": "mkv", ".mp4": "mp4", ".m4v": "mp4", ".mov": "mov", ".webm": "webm"}.get(ext, "mkv")
 
 
+# --- loading from the internet --------------------------------------------------
+
+
+def public_url(url):
+    """The address if it may be loaded: http or https, and a host that is on
+    the internet, not in the own network (that would reach services of this
+    server or of the home network)."""
+    if not isinstance(url, str) or not url or len(url) > FETCH_URL_MAX or any(c in url for c in "\r\n\t "):
+        raise Refused(400, "invalid address")
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise Refused(400, "only http and https addresses can be loaded")
+    try:
+        port = parts.port or (443 if parts.scheme == "https" else 80)
+        infos = socket.getaddrinfo(parts.hostname, port, proto=socket.IPPROTO_TCP)
+    except ValueError:
+        raise Refused(400, "invalid address")
+    except OSError:
+        raise Refused(422, "the site of this address is not known (check the address)")
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0].split("%")[0])
+        if not FETCH_LOCAL and (not ip.is_global or ip.is_multicast):
+            raise Refused(403, "addresses in the own network are not loaded")
+    return url
+
+
+def site_of(domain):
+    """The site a cookie belongs to: "www.example.org" and ".example.org"
+    are "example.org", "news.bbc.co.uk" is "bbc.co.uk"."""
+    labels = [x for x in domain.lower().strip(".").split(".") if x]
+    if len(labels) >= 3 and len(labels[-1]) == 2 and len(labels[-2]) <= 3:
+        return ".".join(labels[-3:])
+    return ".".join(labels[-2:])
+
+
+COOKIE_DOMAIN = re.compile(r"^\.?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$")
+SITE_NAME = re.compile(r"^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$")
+
+
+class Logins:
+    """Cookies of video portals, one file per site in Netscape format (the
+    format of cookies.txt, which yt-dlp reads). Only the service user can
+    read the folder; the files are given to a download and nowhere else."""
+
+    HEADER = "# Netscape HTTP Cookie File\n# Saved by the CryptBridge player service. Like a password: keep it secret.\n"
+
+    def __init__(self, folder):
+        self.folder = folder
+
+    def check(self):
+        if not self.folder or not os.path.isdir(self.folder):
+            raise Refused(501, "this server keeps no logins (update CryptBridge)")
+
+    def save(self, text):
+        self.check()
+        if not isinstance(text, str) or len(text) > LOGINS_MAX:
+            raise Refused(400, "missing or too large cookies.txt")
+        sites = {}
+        for line in text.replace("\r\n", "\n").split("\n"):
+            raw = line
+            if line.startswith("#HttpOnly_"):
+                line = line[len("#HttpOnly_"):]
+            elif not line.strip() or line.startswith("#"):
+                continue
+            f = line.split("\t")
+            if len(f) != 7 or not COOKIE_DOMAIN.match(f[0].lower()) or f[1] not in ("TRUE", "FALSE") or f[3] not in ("TRUE", "FALSE"):
+                continue
+            if not re.fullmatch(r"-?\d+(\.\d+)?", f[4]) or not f[5] or any(c in raw for c in "\x00\r"):
+                continue
+            sites.setdefault(site_of(f[0]), []).append(raw)
+        if not sites:
+            raise Refused(422, "no cookies found: export them as cookies.txt (Netscape format)")
+        for site, lines in sites.items():
+            path = os.path.join(self.folder, site + ".txt")
+            tmp = path + ".new"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(self.HEADER + "\n".join(lines) + "\n")
+            os.replace(tmp, path)
+        return sorted(sites)
+
+    def views(self):
+        self.check()
+        out = []
+        now = time.time()
+        for name in sorted(os.listdir(self.folder)):
+            if not name.endswith(".txt"):
+                continue
+            path = os.path.join(self.folder, name)
+            count, ends = 0, []
+            with open(path, encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    if line.startswith("#") and not line.startswith("#HttpOnly_"):
+                        continue
+                    parts = line.rstrip("\n").split("\t")
+                    if len(parts) == 7:
+                        count += 1
+                        try:
+                            if float(parts[4]) > 0:
+                                ends.append(float(parts[4]))
+                        except ValueError:
+                            pass
+            out.append({"site": name[:-4], "cookies": count, "saved": int(os.path.getmtime(path)),
+                        "expires": int(max(ends)) if ends else 0, "expired": bool(ends) and max(ends) < now})
+        return out
+
+    def delete(self, site):
+        self.check()
+        if not isinstance(site, str) or not SITE_NAME.match(site):
+            raise Refused(400, "invalid site")
+        try:
+            os.remove(os.path.join(self.folder, site + ".txt"))
+        except FileNotFoundError:
+            raise Refused(404, "no logins for this site")
+
+    def merged(self, target):
+        """All saved cookies in one file for a download, or None if there are none."""
+        if not self.folder or not os.path.isdir(self.folder):
+            return None
+        names = sorted(n for n in os.listdir(self.folder) if n.endswith(".txt"))
+        if not names:
+            return None
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as out:
+            out.write(self.HEADER)
+            for name in names:
+                with open(os.path.join(self.folder, name), encoding="utf-8", errors="replace") as f:
+                    out.writelines(line if line.endswith("\n") else line + "\n" for line in f if not line.startswith("# "))
+        return target
+
+
+# yt-dlp writes for developers; the usual troubles in sentences the web
+# player can translate (the first match wins). After VideoCatcher's rules.
+YTDLP_ERRORS = [
+    (("sign in to confirm", "not a bot", "login required", "http error 401", "unauthorized", "requires authentication",
+      "registered users", "you need to log in", "private video", "this video is private", "members-only", "join this channel",
+      "premium", "subscriber", "purchase", "confirm your age", "age-restricted", "age restricted", "inappropriate for some users"),
+     "the site only shows this video to logged-in users"),
+    (("drm",), "the video is protected against copying (DRM)"),
+    (("not available in your country", "geo restrict", "geo-restrict", "blocked it in your country"),
+     "the video is not available in the country of the server"),
+    (("unsupported url",), "no video found at this address"),
+    (("video unavailable", "has been removed", "does not exist", "http error 404"), "the video is gone or the address is wrong"),
+]
+
+
+def ytdlp_error(why):
+    low = why.lower()
+    for words, sentence in YTDLP_ERRORS:
+        if any(w in low for w in words):
+            return sentence
+    return "yt-dlp: " + why[:300]
+
+
+class SafeRedirect(urllib.request.HTTPRedirectHandler):
+    """Follows a redirect only to an address that may be loaded itself."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        public_url(urllib.parse.urljoin(req.full_url, newurl))
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def file_name_of(response, url):
+    """The name a server gives its file: Content-Disposition, else the end of the address."""
+    disp = response.headers.get("Content-Disposition", "")
+    m = re.search(r"filename\*=UTF-8''([^;]+)", disp, re.IGNORECASE) or re.search(r'filename="?([^";]+)"?', disp, re.IGNORECASE)
+    name = urllib.parse.unquote(m.group(1)) if m else urllib.parse.unquote(posixpath.basename(urllib.parse.urlsplit(response.geturl() or url).path))
+    name = re.sub(r'[\x00-\x1f/\\:*?"<>|]', "_", name).strip(" .")[:NAME_MAX]
+    return name
+
+
+WEB_PAGE = re.compile(r"^(text/html|application/xhtml|application/json|text/plain)", re.IGNORECASE)
+
+
 class Job:
     def __init__(self, kind, path, user, params):
         self.id = uuid.uuid4().hex[:12]
@@ -3037,16 +3417,22 @@ class Job:
         self.cancelled = False
 
     def view(self):
-        return {"id": self.id, "kind": self.kind, "path": self.path, "user": self.user, "state": self.state,
+        view = {"id": self.id, "kind": self.kind, "path": self.path, "user": self.user, "state": self.state,
                 "progress": round(self.progress, 3), "message": self.message, "result": self.result, "created": self.created}
+        if self.kind == "fetch":
+            view["source"] = urllib.parse.urlsplit(self.params["url"]).hostname or ""
+        return view
+
+    def finished(self):
+        return self.state in ("done", "failed", "cancelled")
 
 
 class Jobs:
-    """One ffmpeg job at a time, in the order they came. The work happens in
-    a local folder; only the finished file is copied into the vault."""
+    """One job at a time, in the order they came. The work happens in a
+    local folder; only the finished file is copied into the vault."""
 
-    def __init__(self, store, work):
-        self.store, self.work = store, work
+    def __init__(self, store, work, logins=None):
+        self.store, self.work, self.logins = store, work, logins or Logins("")
         self.items = []
         self.lock = threading.Lock()
         self.wake = threading.Condition(self.lock)
@@ -3055,7 +3441,7 @@ class Jobs:
     def add(self, job):
         with self.lock:
             self.items.append(job)
-            done = [j for j in self.items if j.state in ("done", "failed", "cancelled")]
+            done = [j for j in self.items if j.finished()]
             for old in done[:-JOBS_KEPT]:
                 self.items.remove(old)
             self.wake.notify()
@@ -3067,7 +3453,22 @@ class Jobs:
 
     def views(self):
         with self.lock:
+            old = time.time() - JOBS_DAYS * 86400
+            self.items = [j for j in self.items if not (j.finished() and j.created < old)]
             return [j.view() for j in reversed(self.items)]
+
+    def forget(self, job_id):
+        """Takes a finished job off the list, or all finished ones (job_id None)."""
+        with self.lock:
+            if job_id is None:
+                self.items = [j for j in self.items if not j.finished()]
+                return
+            job = next((j for j in self.items if j.id == job_id), None)
+            if job is None:
+                raise Refused(404, "no such job")
+            if not job.finished():
+                raise Refused(409, "the job is still running: stop it first")
+            self.items.remove(job)
 
     def cancel(self, job_id):
         job = self.find(job_id)
@@ -3151,6 +3552,9 @@ class Jobs:
         return rel
 
     def run(self, job):
+        if job.kind == "fetch":
+            self.fetch(job)
+            return
         if not shutil.which("ffmpeg"):
             raise Refused(501, "ffmpeg is not installed")
         src = self.store.real(job.path)
@@ -3174,6 +3578,150 @@ class Jobs:
                 job.message = "original moved to the trash"
         finally:
             shutil.rmtree(workdir, ignore_errors=True)
+
+    def fetch(self, job):
+        """Loads an address into the work folder, checks the file and copies it
+        into the vault. Whatever goes wrong, the work folder goes."""
+        folder = self.store.real(job.path)
+        if not os.path.isdir(folder):
+            raise Refused(404, "no such folder")
+        workdir = os.path.join(self.work, job.id)
+        os.makedirs(os.path.join(workdir, "dl"), mode=0o700, exist_ok=True)
+        try:
+            self.check_space(FETCH_MIN)
+            cookies = self.logins.merged(os.path.join(workdir, "cookies.txt"))
+            got = self.download(job, workdir, cookies)
+            if got is None:
+                got = self.portal(job, workdir, cookies)
+            if job.cancelled:
+                raise Refused(499, "cancelled")
+            if not os.path.isfile(got) or os.path.getsize(got) < FETCH_MIN:
+                raise Refused(422, "the download is smaller than 5 MB, so it did not work (deleted)")
+            if shutil.which("ffprobe"):
+                try:
+                    info = probe(got)
+                except Refused:
+                    info = {"streams": [], "duration": 0}
+                if not any(st["type"] in ("video", "audio") for st in info["streams"]):
+                    raise Refused(422, "the download is no video (deleted)")
+                if os.path.splitext(got)[1].lower() not in MEDIA_TYPES:
+                    kind = info.get("format", "").split(",")
+                    ext = next((e for f, e in (("mp4", ".mp4"), ("webm", ".webm"), ("matroska", ".mkv"), ("mpegts", ".ts"),
+                                               ("avi", ".avi"), ("mp3", ".mp3"), ("ogg", ".ogg")) if f in kind), "")
+                    if ext:
+                        os.rename(got, got + ext)
+                        got += ext
+            ext = os.path.splitext(got)[1].lower()
+            name = job.params.get("name") or os.path.basename(got)
+            if os.path.splitext(name)[1].lower() not in MEDIA_TYPES and ext:
+                name += ext
+            if not valid_name(name):
+                name = "video" + (ext or ".mp4")
+            self.deliver(job, got, folder, name, 0.9)
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
+
+    def download(self, job, workdir, cookies):
+        """A video file at the address: loaded straight away. None if the
+        address is a web page (then it is one for yt-dlp)."""
+        url = public_url(job.params["url"])
+        jar = http.cookiejar.MozillaCookieJar()
+        if cookies:
+            try:
+                jar.load(cookies, ignore_discard=True, ignore_expires=True)
+            except (OSError, http.cookiejar.LoadError):
+                pass  # a broken line in the logins: load without them
+        opener = urllib.request.build_opener(SafeRedirect(), urllib.request.HTTPCookieProcessor(jar))
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (CryptBridge player)", "Accept": "*/*"})
+        try:
+            response = opener.open(req, timeout=FETCH_IDLE)
+        except urllib.error.HTTPError as e:
+            if shutil.which("yt-dlp") and e.code in (401, 403, 405, 406):
+                return None  # some portals refuse plain requests; yt-dlp knows them
+            raise Refused(422, f"the site answered {e.code} {e.reason}")
+        except urllib.error.URLError as e:
+            if isinstance(e.reason, Refused):
+                raise e.reason
+            raise Refused(422, "the site did not answer: " + str(e.reason)[:200])
+        except Refused:
+            raise
+        with response:
+            if WEB_PAGE.match(response.headers.get("Content-Type", "")):
+                return None
+            total = int(response.headers.get("Content-Length") or 0)
+            if total:
+                self.check_space(total)
+            name = file_name_of(response, url) or "video"
+            target = os.path.join(workdir, "dl", name)
+            done, last_check = 0, 0
+            with open(target, "wb") as out:
+                while True:
+                    if job.cancelled:
+                        raise Refused(499, "cancelled")
+                    try:
+                        block = response.read(CHUNK)
+                    except (OSError, socket.timeout) as e:
+                        raise Refused(422, "the download broke off: " + str(e)[:200])
+                    if not block:
+                        break
+                    out.write(block)
+                    done += len(block)
+                    if done - last_check > 256 * CHUNK:
+                        last_check = done
+                        self.check_space(0)
+                    job.progress = 0.9 * done / total if total else min(0.85, done / (done + 512 * CHUNK))
+            if total and done < total:
+                raise Refused(422, "the download broke off")
+        return target
+
+    def portal(self, job, workdir, cookies):
+        """A page of a video portal: yt-dlp finds the video, best as MP4 with
+        H.264 (plays on the iPhone and the Apple TV)."""
+        ytdlp = shutil.which("yt-dlp")
+        if not ytdlp:
+            raise Refused(422, "the address is a web page, not a video file; for video portals yt-dlp is needed (sudo cryptbridge player on)")
+        out = os.path.join(workdir, "dl")
+        cmd = [ytdlp, "--ignore-config", "--no-playlist", "--no-cache-dir", "--newline", "--no-mtime",
+               "--progress-template", "download:CBP %(progress.downloaded_bytes)s %(progress.total_bytes)s %(progress.total_bytes_estimate)s",
+               "-S", "vcodec:h264,res,acodec:m4a", "--merge-output-format", "mp4",
+               "--windows-filenames", "--trim-filenames", "150", "-o", os.path.join(out, "%(title)s.%(ext)s")]
+        if cookies:
+            cmd += ["--cookies", cookies]
+        cmd += ["--", job.params["url"]]
+        nice = ["nice", "-n", "10"] if shutil.which("nice") else []
+        job.process = subprocess.Popen(nice + cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=workdir)
+        errors = []
+        threading.Thread(target=lambda: errors.extend(job.process.stderr.read().splitlines()[-4:]), daemon=True).start()
+        part, last, checked = 0, 0, 0
+        for line in job.process.stdout:
+            if not line.startswith("CBP "):
+                continue
+            nums = line.split()[1:]
+            try:
+                got = float(nums[0])
+                total = next((float(x) for x in nums[1:] if x not in ("NA", "None") and float(x) > 0), 0.0)
+            except (ValueError, IndexError):
+                continue
+            if got < last:
+                part += 1  # the sound after the picture
+            last = got
+            if total:
+                job.progress = min(0.88, (part + got / total) / (part + 1) * 0.88)
+            checked += 1
+            if checked % 50 == 0:
+                self.check_space(0)
+        code = job.process.wait()
+        if job.cancelled:
+            raise Refused(499, "cancelled")
+        if code != 0:
+            why = " ".join(e.replace("ERROR: ", "") for e in errors if "ERROR" in e) or " ".join(errors) or f"exit code {code}"
+            why = re.sub(r"\s*\(caused by .*\)$", "", re.sub(r"^\[[^\]]+\] [^:]*: ", "", why))
+            raise Refused(422, ytdlp_error(why))
+        files = [os.path.join(out, n) for n in os.listdir(out) if not n.endswith((".part", ".ytdl", ".temp"))]
+        files = [f for f in files if os.path.isfile(f)]
+        if not files:
+            raise Refused(422, "yt-dlp found no video at this address")
+        return max(files, key=os.path.getsize)
 
     def cut(self, job, src, info, workdir, folder, stem, ext):
         segments = job.params["segments"]
@@ -3206,11 +3754,12 @@ class Jobs:
 
 
 class Service:
-    def __init__(self, root, config, work):
+    def __init__(self, root, config, work, logins=""):
         self.store = Store(root)
         self.config_file = config
         self.work = work
-        self.jobs = Jobs(self.store, work)
+        self.logins = Logins(logins)
+        self.jobs = Jobs(self.store, work, self.logins)
         self._clients, self._mtime = {}, None
         self.lock = threading.Lock()
 
@@ -3296,6 +3845,13 @@ class Handler(BaseHTTPRequestHandler):
         claims["client"] = client
         return claims
 
+    def admin_client(self):
+        """Logins are for a paired player that may change files, with an admin token."""
+        claims = self.auth(need_admin=True)
+        if not claims["client"]["admin"]:
+            raise Refused(403, "this web player may not change anything on this server")
+        return claims
+
     def allowed(self, claims, path, admin=False):
         path = clean_path(path)
         if not may_read(claims, path):
@@ -3341,7 +3897,8 @@ class Handler(BaseHTTPRequestHandler):
             if route == "/v1/ping":
                 claims = self.auth()
                 self.send_json({"ok": True, "version": VERSION, "admin": claims["client"]["admin"], "scope": claims["scope"],
-                                "ffmpeg": bool(shutil.which("ffmpeg")), "user": claims["user"]})
+                                "ffmpeg": bool(shutil.which("ffmpeg")), "user": claims["user"], "fetch": True,
+                                "ytdlp": bool(shutil.which("yt-dlp")), "logins": bool(self.service.logins.folder)})
             elif route == "/v1/list":
                 claims = self.auth()
                 path = clean_path(self.param("path", "/"))
@@ -3374,6 +3931,9 @@ class Handler(BaseHTTPRequestHandler):
             elif route == "/v1/jobs":
                 self.auth(need_admin=True)
                 self.send_json({"jobs": self.service.jobs.views()})
+            elif route == "/v1/logins":
+                self.admin_client()
+                self.send_json({"logins": self.service.logins.views(), "ytdlp": bool(shutil.which("yt-dlp"))})
             else:
                 raise Refused(404, "unknown address")
         except Refused as e:
@@ -3445,6 +4005,19 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(self.new_job(claims, data))
             elif route == "/v1/job/cancel":
                 self.service.jobs.cancel(str(data.get("id", "")))
+                self.send_json({"ok": True})
+            elif route == "/v1/job/forget":
+                self.service.jobs.forget(None if data.get("all") is True else str(data.get("id", "")))
+                self.send_json({"ok": True})
+            elif route == "/v1/logins":
+                self.admin_client()
+                sites = self.service.logins.save(data.get("text"))
+                log("info", "logins saved", sites=",".join(sites), user=claims["user"])
+                self.send_json({"ok": True, "sites": sites})
+            elif route == "/v1/logins/delete":
+                self.admin_client()
+                self.service.logins.delete(data.get("site"))
+                log("info", "logins deleted", site=data.get("site"), user=claims["user"])
                 self.send_json({"ok": True})
             else:
                 raise Refused(404, "unknown address")
@@ -3526,7 +4099,15 @@ class Handler(BaseHTTPRequestHandler):
         if in_trash(path):
             raise Refused(400, "restore the file first")
         params = {"trash_original": bool(data.get("trash_original"))}
-        if kind == "cut":
+        if kind == "fetch":
+            # path is the folder the video goes to, inside a vault.
+            if path == "/" or not os.path.isdir(self.service.store.real(path)):
+                raise Refused(400, "choose a folder in a vault")
+            name = data.get("name") or ""
+            if name and not valid_name(name):
+                raise Refused(400, "invalid name")
+            params = {"url": public_url(data.get("url")), "name": name}
+        elif kind == "cut":
             segments = data.get("segments")
             if not isinstance(segments, list) or not 1 <= len(segments) <= 100:
                 raise Refused(400, "invalid segments")
@@ -3611,7 +4192,9 @@ def serve(args):
     opts = dict(zip(args[::2], args[1::2]))
     root, addr, config, work = opts["--root"], opts["--addr"], opts["--config"], opts["--work"]
     host, port = addr.rsplit(":", 1)
-    Handler.service = Service(root, config, work)
+    global FETCH_LOCAL
+    FETCH_LOCAL = opts.get("--allow-local-fetch") == "yes"
+    Handler.service = Service(root, config, work, opts.get("--logins", ""))
     os.makedirs(work, mode=0o700, exist_ok=True)
     for name in os.listdir(work):  # leftovers of jobs cut off by a restart
         shutil.rmtree(os.path.join(work, name), ignore_errors=True)
@@ -3634,7 +4217,7 @@ def main(argv):
     if len(argv) >= 2 and argv[1] == "serve":
         serve(argv[2:])
     else:
-        print("usage: player.py serve --root DIR --addr HOST:PORT --config FILE --work DIR", file=sys.stderr)
+        print("usage: player.py serve --root DIR --addr HOST:PORT --config FILE --work DIR [--logins DIR]", file=sys.stderr)
         return 2
     return 0
 
@@ -4900,6 +5483,7 @@ uninstall() {
 	info "Your files in the cloud are NOT touched."
 	confirm "Remove the CryptBridge services from this server?" n || exit 0
 	systemctl disable --now rclone-webdav.service cryptbridge-player.service >>"$LOG_FILE" 2>&1 || true
+	remove_player_tools
 	local id
 	for id in $(vault_ids); do
 		select_vault "$id"
@@ -4945,7 +5529,7 @@ uninstall() {
 		rm -rf "$WEB_DIR"
 	fi
 	rm -f "$SELF_INSTALLED" "$TRAY_FILE" "$PLAYER_FILE"
-	rm -rf "$PLAYER_WORK_DIR"
+	rm -rf "$PLAYER_WORK_DIR" "$PLAYER_LOGINS_DIR" # the logins are worth nothing without the player, and secret
 	rmdir "$(dirname "$TRAY_FILE")" 2>/dev/null || true
 	ok "CryptBridge removed"
 }

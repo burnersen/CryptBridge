@@ -25,6 +25,7 @@ import threading
 import time
 import unittest
 import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PLAYER = sys.argv.pop(1) if len(sys.argv) > 1 else os.environ.get("CB_PLAYER_PY", "")
 spec = importlib.util.spec_from_file_location("player", PLAYER)
@@ -35,6 +36,7 @@ KEY = os.urandom(32)
 READER_KEY = os.urandom(32)
 ORIGIN = "https://player.example.org"
 HAVE_FFMPEG = bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
+HAVE_YTDLP = bool(shutil.which("yt-dlp"))
 
 
 def token(scope="r", path="/", ttl=600, client="web1", key=KEY, user="tester"):
@@ -45,6 +47,39 @@ def free_port():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
+
+
+class Site(BaseHTTPRequestHandler):
+    """A web site to load from: files, a page, a redirect, one behind a login."""
+    files = {}
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        path = self.path.split("?")[0]
+        if path == "/moved":
+            self.send_response(302)
+            self.send_header("Location", "/big.mp4")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if path == "/members.mp4" and "session=letmein" not in self.headers.get("Cookie", ""):
+            self.send_response(403)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        body, ctype = self.files.get(path.replace("/members.mp4", "/big.mp4"), (None, None))
+        if body is None:
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
 
 class PlayerTest(unittest.TestCase):
@@ -71,9 +106,25 @@ class PlayerTest(unittest.TestCase):
             subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=320x240:rate=25:duration=6",
                             "-f", "lavfi", "-i", "sine=frequency=440:duration=6", "-c:v", "libx264", "-g", "25",
                             "-c:a", "ac3", "-shortest", os.path.join(cls.root, "Films", "movie.mkv")], check=True)
+        big = os.path.join(cls.tmp, "big.mp4")
+        if HAVE_FFMPEG:
+            # Over 5 MB: lossless picture of noise.
+            subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "nullsrc=size=640x360:rate=25:duration=3,geq=random(1)*255:128:128",
+                            "-c:v", "libx264", "-qp", "0", "-preset", "ultrafast", "-pix_fmt", "yuv420p", big], check=True)
+            with open(big, "rb") as f:
+                Site.files["/big.mp4"] = (f.read(), "video/mp4")
+        Site.files["/small.mp4"] = (os.urandom(1024 * 1024), "video/mp4")
+        Site.files["/noise.bin"] = (os.urandom(6 * 1024 * 1024), "application/octet-stream")
+        Site.files["/page.html"] = (b'<html><body><video src="big.mp4"></video></body></html>', "text/html; charset=utf-8")
+        cls.site = ThreadingHTTPServer(("127.0.0.1", 0), Site)
+        cls.site_url = f"http://127.0.0.1:{cls.site.server_address[1]}"
+        threading.Thread(target=cls.site.serve_forever, daemon=True).start()
+        cls.logins = os.path.join(cls.tmp, "logins")
+        os.makedirs(cls.logins, mode=0o700)
         cls.port = free_port()
         cls.proc = subprocess.Popen([sys.executable, PLAYER, "serve", "--root", cls.root, "--addr", f"127.0.0.1:{cls.port}",
-                                     "--config", cls.config, "--work", os.path.join(cls.tmp, "work")],
+                                     "--config", cls.config, "--work", os.path.join(cls.tmp, "work"),
+                                     "--logins", cls.logins, "--allow-local-fetch", "yes"],
                                     stderr=subprocess.PIPE, text=True)
         cls.log = []
         threading.Thread(target=lambda: cls.log.extend(cls.proc.stderr), daemon=True).start()
@@ -86,6 +137,7 @@ class PlayerTest(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
+        cls.site.shutdown()
         cls.proc.terminate()
         cls.proc.wait(5)
         shutil.rmtree(cls.tmp, ignore_errors=True)
@@ -340,6 +392,103 @@ class PlayerTest(unittest.TestCase):
         bad = {"kind": "cut", "path": "/Films/movie.mp4", "segments": [[3, 1]]}
         self.assertEqual(self.request("POST", "/v1/job", token("a"), bad)[0], 400)
         self.assertEqual(self.request("POST", "/v1/job", token("r"), {"kind": "remux", "path": "/Films/movie.mp4"})[0], 403)
+
+    # --- loading from the internet ---
+
+    def test_public_url(self):
+        for url in ("http://127.0.0.1/x.mp4", "http://10.1.2.3/x", "http://192.168.0.5/", "http://[::1]/", "http://localhost/x",
+                    "http://169.254.169.254/latest"):
+            with self.assertRaises(player.Refused) as e:
+                player.public_url(url)
+            self.assertEqual(e.exception.status, 403, url)
+        for url in ("ftp://example.org/x", "file:///etc/passwd", "javascript:alert(1)", "", "http://exa mple.org/"):
+            with self.assertRaises(player.Refused) as e:
+                player.public_url(url)
+            self.assertEqual(e.exception.status, 400, url)
+        self.assertEqual([player.site_of(d) for d in (".youtube.com", "www.example.org", "news.bbc.co.uk", "a.b.example.com")],
+                         ["youtube.com", "example.org", "bbc.co.uk", "example.com"])
+        self.assertEqual(player.ytdlp_error("Sign in to confirm you're not a bot. Use --cookies"), "the site only shows this video to logged-in users")
+        self.assertEqual(player.ytdlp_error("Unsupported URL: https://example.org/"), "no video found at this address")
+        self.assertEqual(player.ytdlp_error("something new"), "yt-dlp: something new")
+
+    def fetch(self, url, name="", folder="/Backup"):
+        status, data = self.request("POST", "/v1/job", token("a"), {"kind": "fetch", "path": folder, "url": url, "name": name})
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["job"]["source"], "127.0.0.1")
+        return self.wait_job(data["job"]["id"])
+
+    def assert_no_leftovers(self):
+        self.assertEqual(os.listdir(os.path.join(self.tmp, "work")), [])
+        self.assertEqual([n for n in os.listdir(os.path.join(self.root, "Backup")) if n.startswith(".")], [])
+
+    def test_fetch_refused(self):
+        before = sorted(os.listdir(os.path.join(self.root, "Backup")))
+        job = self.fetch(self.site_url + "/small.mp4")
+        self.assertEqual(job["state"], "failed")
+        self.assertIn("smaller than 5 MB", job["message"])
+        job = self.fetch(self.site_url + "/nothing.mp4")
+        self.assertEqual((job["state"], job["message"]), ("failed", "the site answered 404 Not Found"))
+        if HAVE_FFMPEG:
+            job = self.fetch(self.site_url + "/noise.bin")
+            self.assertEqual((job["state"], job["message"]), ("failed", "the download is no video (deleted)"))
+        if not HAVE_YTDLP:
+            job = self.fetch(self.site_url + "/page.html")
+            self.assertEqual(job["state"], "failed")
+            self.assertIn("yt-dlp is needed", job["message"])
+        self.assertEqual(sorted(os.listdir(os.path.join(self.root, "Backup"))), before)
+        self.assert_no_leftovers()
+        bad = [{"kind": "fetch", "path": "/", "url": self.site_url + "/big.mp4"},
+               {"kind": "fetch", "path": "/Backup", "url": "ftp://example.org/x"},
+               {"kind": "fetch", "path": "/Backup", "url": self.site_url + "/big.mp4", "name": "../x"},
+               {"kind": "fetch", "path": "/Films/clip.bin", "url": self.site_url + "/big.mp4"}]
+        for body in bad:
+            self.assertEqual(self.request("POST", "/v1/job", token("a"), body)[0], 400, body)
+        self.assertEqual(self.request("POST", "/v1/job", token("r"), {"kind": "fetch", "path": "/Backup", "url": self.site_url})[0], 403)
+
+    @unittest.skipUnless(HAVE_FFMPEG, "no ffmpeg")
+    def test_fetch_and_logins(self):
+        job = self.fetch(self.site_url + "/moved", name="Holiday")
+        self.assertEqual((job["state"], job["result"]), ("done", ["/Backup/Holiday.mp4"]), job)
+        self.assertEqual(os.path.getsize(os.path.join(self.root, "Backup", "Holiday.mp4")), len(Site.files["/big.mp4"][0]))
+        job = self.fetch(self.site_url + "/big.mp4")
+        self.assertEqual(job["result"], ["/Backup/big.mp4"])
+        self.assert_no_leftovers()
+
+        # Behind a login: refused without the cookie, loaded with it.
+        job = self.fetch(self.site_url + "/members.mp4")
+        self.assertEqual(job["state"], "failed")
+        self.assertIn("403", job["message"])  # by the player itself, or by yt-dlp where it is installed
+        text = "# Netscape HTTP Cookie File\n127.0.0.1\tFALSE\t/\tFALSE\t0\tsession\tletmein\n" \
+               "#HttpOnly_.example.org\tTRUE\t/\tTRUE\t4102444800\tid\tx1\nnot a cookie line\n"
+        self.assertEqual(self.request("POST", "/v1/logins", token("r"), {"text": text})[0], 403)
+        reader = token("a", client="reader", key=READER_KEY)
+        self.assertEqual(self.request("POST", "/v1/logins", reader, {"text": text})[0], 403)
+        status, data = self.request("POST", "/v1/logins", token("a"), {"text": text})
+        self.assertEqual((status, data["sites"]), (200, ["0.1", "example.org"]))
+        self.assertEqual(oct(os.stat(os.path.join(self.logins, "example.org.txt")).st_mode & 0o777), "0o600")
+        logins = self.request("GET", "/v1/logins", token("a"))[1]["logins"]
+        self.assertEqual([(x["site"], x["cookies"]) for x in logins], [("0.1", 1), ("example.org", 1)])
+        self.assertEqual(self.request("GET", "/v1/logins", token("r"))[0], 403)
+        self.assertEqual(self.request("POST", "/v1/logins", token("a"), {"text": "nothing here"})[0], 422)
+        job = self.fetch(self.site_url + "/members.mp4")
+        self.assertEqual((job["state"], job["result"]), ("done", ["/Backup/members.mp4"]), job)
+        self.assertEqual(self.request("POST", "/v1/logins/delete", token("a"), {"site": "../x"})[0], 400)
+        self.assertEqual(self.request("POST", "/v1/logins/delete", token("a"), {"site": "0.1"})[0], 200)
+        self.assertEqual(self.request("POST", "/v1/logins/delete", token("a"), {"site": "0.1"})[0], 404)
+        self.assert_no_leftovers()
+
+        if HAVE_YTDLP:
+            job = self.fetch(self.site_url + "/page.html", name="From a page")
+            self.assertEqual((job["state"], job["result"]), ("done", ["/Backup/From a page.mp4"]), job)
+            self.assert_no_leftovers()
+
+        # Finished jobs can be taken off the list, one or all.
+        jobs = self.request("GET", "/v1/jobs", token("a"))[1]["jobs"]
+        self.assertEqual(self.request("POST", "/v1/job/forget", token("a"), {"id": jobs[0]["id"]})[0], 200)
+        self.assertEqual(self.request("POST", "/v1/job/forget", token("a"), {"id": jobs[0]["id"]})[0], 404)
+        self.assertEqual(self.request("POST", "/v1/job/forget", token("r"), {"all": True})[0], 403)
+        self.assertEqual(self.request("POST", "/v1/job/forget", token("a"), {"all": True})[0], 200)
+        self.assertEqual(self.request("GET", "/v1/jobs", token("a"))[1]["jobs"], [])
 
 
 if __name__ == "__main__":

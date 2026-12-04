@@ -188,7 +188,8 @@ flowchart TB
   while files go to the cloud, blue arrow down while files come from it, a click for the details.
 - **Watch in the browser**, on the PC and the iPhone: [vault-player](https://github.com/burnersen/vault-player)
   on web space of yours or right on the server (`sudo cryptbridge player web`), with accounts for
-  watching and for managing files, cutting films and turning MKV into MP4.
+  watching and for managing files, cutting films, turning MKV into MP4 and loading videos from the
+  internet (also from portals you are logged in to, with yt-dlp).
 
 How a vault gets onto the server, in four steps:
 
