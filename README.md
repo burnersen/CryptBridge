@@ -71,7 +71,7 @@ drive such as `Z:`. Copy files in, open them, play films, delete them, just as o
 
 <p align="center">
   <img src="docs/images/linux-menu.png" alt="The menu of the CryptBridge Linux server in a terminal: vault, WebDAV, Caddy and fail2ban running, and choices for streaming, vaults, restart, log and uninstall" width="620"><br>
-  <sub><b>The optional Linux server:</b> one menu for streaming, your vaults and the log (check code hidden here).</sub>
+  <sub><b>The optional Linux server:</b> one menu for streaming, your vaults, the live traffic to and from your clouds and the log (check code hidden here).</sub>
 </p>
 
 ## 🚀 Quick start
@@ -181,6 +181,9 @@ flowchart TB
 - Keys arrive in an encrypted **transfer block**; the same **check code** on PC and server proves they match.
 - Shares ports 80 and 443 with your website: CryptBridge pauses nginx or Apache while streaming is on and
   starts it again afterwards.
+- **See what goes up and down**, live: `cryptbridge traffic` (or *Traffic* in the menu) shows for every
+  vault which files go to the cloud and come from it, with speed and progress, how many still wait for
+  their upload, and the latest finished ones. Over SSH, remote desktop or Sunshine/Moonlight alike.
 
 How a vault gets onto the server, in four steps:
 

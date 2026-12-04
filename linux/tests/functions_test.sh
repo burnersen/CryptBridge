@@ -201,6 +201,9 @@ save_settings
 	unit="$(<"$UNIT_DIR/rclone-mount-1.service")"
 	[[ "$unit" == *"--dir-cache-time $QUIET_DIR_CACHE_TIME "* && "$unit" == *"in MEGA"* ]] && r=minute || r="$unit"
 	check "vault unit: MEGA reports no changes, folders kept a minute" minute "$r"
+	[[ "$unit" == *"--rc-addr unix://$RC_RUN_DIR/1/rc.sock "* && "$unit" == *"--rc-no-auth "* &&
+		"$unit" == *"RuntimeDirectory=cryptbridge/1"$'\n'"RuntimeDirectoryMode=0700"* ]] && r=private || r="$unit"
+	check "vault unit: control connection on a socket only the user may reach" private "$r"
 	write_webdav_unit
 	unit="$(<"$WEBDAV_UNIT")"
 	[[ "$unit" == *"serve webdav \"$CB_MOUNT_DIR\""* && "$unit" == *'--config ""'* && "$unit" != *BindsTo* ]] && r=folder || r="$unit"
@@ -715,6 +718,78 @@ r="$( (
 	echo "$CB_USER|$(grep -c "not a number" "$CB_TEST_ROOT/choose_user.err")"
 ) )"
 check "choose_user: a number is refused with a hint, the name typed next is taken" "$desktop_user|1" "$r"
+
+# --- traffic view: what goes up and down, as rclone reports it -------------
+# A running vault with an upload, a download, files waiting and finished
+# ones (rclone's answers as measured with rclone 1.76), one switched off with
+# a file waiting, and one mounted by an older CryptBridge (no socket).
+traffic_fixture='[
+ {"name":"Filme","cloud":"pCloud","state":"running","waiting":0,
+  "stats":{"bytes":33557536,"transfers":2,"errors":0,"transferring":[
+   {"name":"film.mkv","size":20971520,"bytes":11530240,"percentage":54,"speed":3500000,"srcFs":"cbvault:"},
+   {"name":"upload.bin","size":12582912,"bytes":131120,"percentage":1,"speed":64000,"srcFs":":local{8un-i}:/var/cache/cryptbridge/1/vfs/cbvault","dstFs":"cbvault:"}]},
+  "vfs":{"diskCache":{"uploadsInProgress":1,"uploadsQueued":4,"erroredFiles":0,"outOfSpace":false}},
+  "finished":{"transferred":[
+   {"name":"alt.mkv","size":2000000000,"bytes":2000000000,"error":"","srcFs":"cbvault:","completed_at":"2026-12-04T11:37:48.724643145Z","what":"transferring"},
+   {"name":"neu.mkv","size":1500000,"bytes":1500000,"error":"","dstFs":"cbvault:","completed_at":"2026-12-04T11:37:54.5Z","what":"transferring"},
+   {"name":"kaputt.mkv","size":10,"bytes":0,"error":"quota exceeded","dstFs":"cbvault:","completed_at":"2026-12-04T11:38:00Z","what":"transferring"}]}},
+ {"name":"Serien","cloud":"MEGA","state":"off","waiting":1,"stats":{},"vfs":{},"finished":{}},
+ {"name":"Dokus","cloud":"OneDrive","state":"noview","waiting":0,"stats":{},"vfs":{},"finished":{}}
+]'
+out="$(printf '%s' "$traffic_fixture" | TZ=UTC format_traffic full 80)"
+[[ "$out" == *"↑ up 64 kB/s   ↓ down 3.5 MB/s"* ]] && r=totals || r="$out"
+check "traffic: total speed up and down" totals "$r"
+[[ "$out" == *"↑ Uploading"*"64 kB/s   1 file, 4 more waiting"* && "$out" == *"↑ upload.bin"*" 1 %"*"131 kB of  12.6 MB"* ]] && r=up || r="$out"
+check "traffic: an upload goes to the vault, the others wait" up "$r"
+[[ "$out" == *"↓ Downloading"*"3.5 MB/s   1 file"* && "$out" == *"↓ film.mkv"*"54 %"*"11.5 MB of  21.0 MB"* ]] && r=down || r="$out"
+check "traffic: a download comes from the vault" down "$r"
+[[ "$out" == *"✗ 11:38  kaputt.mkv"*"failed: quota exceeded"*"↑ 11:37  neu.mkv"*"1.5 MB"*"↓ 11:37  alt.mkv"*"2.0 GB"* ]] && r=done || r="$out"
+check "traffic: finished ones, newest first, a failed one marked" done "$r"
+[[ "$out" == *"Since the vault started: 33.6 MB moved in 2 files"* ]] && r=total || r="$out"
+check "traffic: what moved since the vault started" total "$r"
+[[ "$out" == *$'Serien (MEGA)\n  switched off\n  ↑ 1 file waiting for the upload'* ]] && r=off || r="$out"
+check "traffic: a switched-off vault names the files still waiting" off "$r"
+[[ "$out" == *$'Dokus (OneDrive)\n  running, but without the traffic view yet'*"sudo cryptbridge setup"* ]] && r=old || r="$out"
+check "traffic: a mount of an older CryptBridge asks for the setup" old "$r"
+long="$(printf '%s' '[{"name":"V","cloud":"pCloud","state":"running","waiting":0,"stats":{"transferring":[{"name":"ein sehr sehr langer Dateiname mit Ümlauten, der nicht passt.mkv","size":1,"bytes":0,"percentage":0,"speed":0,"dstFs":"cbvault:"}]},"vfs":{},"finished":{}}]' | format_traffic full 70)"
+line="$(grep '↑ ein' <<<"$long")"
+[[ "$line" == *"…   0 %"* && $(LC_ALL=C.UTF-8 wc -m <<<"$line") -le 71 ]] && r=fits || r="$line"
+check "traffic: a long name is cut to fit the width" fits "$r"
+out="$(printf '%s' "$traffic_fixture" | format_traffic summary)"
+check "traffic: one line for the status" "Traffic now: ↑ 64 kB/s, 1 file on the way, 5 waiting   ↓ 3.5 MB/s, 1 file on the way   (details: menu 5)" "$out"
+out="$(printf '%s' '[{"name":"V","cloud":"pCloud","state":"running","waiting":0,"stats":{"transferring":[]},"vfs":{"diskCache":{"uploadsQueued":0}},"finished":{}},{"name":"W","cloud":"MEGA","state":"off","waiting":0}]' | format_traffic summary)"
+check "traffic: no line for the status while nothing moves" "" "$out"
+out="$(printf '%s' '[{"name":"V","cloud":"pCloud","state":"running","waiting":0,"stats":{"transferring":[]},"vfs":{"diskCache":{}},"finished":{}}]' | format_traffic full)"
+[[ "$out" == *"nothing goes up or down right now"* ]] && r=quiet || r="$out"
+check "traffic: a quiet vault says so" quiet "$r"
+
+# vault_traffic: without its socket a running vault has no traffic view, and
+# a socket folder the user may not enter is named as such.
+before=$failures
+(
+	vault_state() { echo running; }
+	CB_VAULT_ID=7 CB_VAULT_NAME="Filme" CB_SERVICE=pcloud CB_USER=tester
+	r="$(vault_traffic | jq -r .state)"
+	check "vault_traffic: no socket, no traffic view" noview "$r"
+	ask_mount core/stats && r=answered || r=failed
+	check "ask_mount: fails without a socket" failed "$r"
+	ask_mount() { return 1; }
+	rc_socket() { printf '%s/fake.sock' "$CB_TEST_ROOT"; }
+	python3 -c 'import socket,sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$(rc_socket)" 2>/dev/null &&
+		check "vault_traffic: a socket that does not answer" silent "$(vault_traffic | jq -r .state)"
+	unset -f ask_mount rc_socket
+	mkdir -p "$RC_RUN_DIR/7" && chmod 000 "$RC_RUN_DIR/7"
+	if [[ ! -x "$RC_RUN_DIR/7" ]]; then # root may enter it all the same
+		r="$(vault_traffic | jq -r .state)"
+		check "vault_traffic: a socket folder of another user" denied "$r"
+	fi
+	chmod 700 "$RC_RUN_DIR/7"
+	vault_state() { echo off; }
+	r="$(vault_traffic | jq -c '[.state, .waiting]')"
+	check "vault_traffic: a switched-off vault" '["off",0]' "$r"
+	exit $((failures - before))
+)
+failures=$((failures + $?))
 
 # --- default_command: the installed command opens the menu ------------------
 # The texts say "run cryptbridge" for the menu; the downloaded setup.sh (run

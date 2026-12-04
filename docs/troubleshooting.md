@@ -65,6 +65,8 @@
 | The video player cannot reach the server | Run `cryptbridge` on the server: it shows which service is not running. Check ports 80 and 443 at your provider. |
 | A vault is missing in the video player | It is switched off or not running: run `cryptbridge` on the server. A vault that was just switched on or off can take 10 seconds to show up or disappear. |
 | No certificate on the server, log says `rateLimited` | Your provider's host name shares Let's Encrypt's weekly limit with all customers. Use a DuckDNS name or your own domain and run `sudo cryptbridge setup` again (keep the streaming account). |
+| Traffic view: "running, but without the traffic view yet" | The vault was started by CryptBridge 0.14 or older. Run the setup once: `sudo cryptbridge setup` (press Enter to keep everything as it is). |
+| Traffic view: "only … and root may see this" | Run it as the desktop user you named in the setup, or with `sudo cryptbridge traffic`. |
 | "This transfer block comes from a newer CryptBridge" | Download the current `setup.sh` and run it, see [Updating the server](linux-server.md#updating-the-server). |
 
 ## Log files

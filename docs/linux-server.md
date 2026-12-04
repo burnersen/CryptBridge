@@ -22,6 +22,7 @@ Debian 12 and 13 as well (not tested there yet), with or without a desktop.
 - [Getting the block to the server](#getting-the-block-to-the-server)
 - [More vaults](#more-vaults)
 - [The `cryptbridge` command](#the-cryptbridge-command)
+- [What goes up and down: the traffic view](#what-goes-up-and-down-the-traffic-view)
 - [Ports 80 and 443 for a website](#ports-80-and-443-for-a-website)
 - [Updating the server](#updating-the-server)
 - [Video players](#video-players)
@@ -120,12 +121,15 @@ the server already renews it, for example after you signed in again; it is not a
 ## The `cryptbridge` command
 
 The command `cryptbridge` (or the *CryptBridge* desktop icon) opens a menu. It shows the status of every
-vault and the settings for your player, switches vaults or streaming on or off, adds or deletes vaults,
-restarts the services or runs the setup again.
+vault and the settings for your player, shows what goes up to and down from your clouds, switches vaults
+or streaming on or off, adds or deletes vaults, restarts the services or runs the setup again. While
+something is on its way, the status names it in one line, such as
+`Traffic now: ↑ 4.2 MB/s, 2 files on the way, 3 waiting   ↓ 0 B/s`.
 
 | Command | What it does |
 |---|---|
 | `cryptbridge` | open the menu |
+| `cryptbridge traffic` | what goes up to and down from the clouds, live ([below](#what-goes-up-and-down-the-traffic-view)) |
 | `cryptbridge vault` | list the vaults with their check codes |
 | `sudo cryptbridge vault add` | add a vault, or renew one, with a transfer block |
 | `sudo cryptbridge vault on NAME` / `off NAME` | switch a vault on or off (put a name with spaces in quotes) |
@@ -134,6 +138,53 @@ restarts the services or runs the setup again.
 | `sudo cryptbridge streaming off` / `on` | switch streaming off or on |
 | `sudo cryptbridge setup` | run the setup again |
 | `sudo cryptbridge uninstall` | remove everything except your files in the cloud |
+
+## What goes up and down: the traffic view
+
+Did your new files really get to the cloud, and is the film you watch coming down right now? Choose
+*5) Traffic* in the `cryptbridge` menu, or run `cryptbridge traffic`. The view updates itself every
+two seconds; any key takes you back.
+
+```text
+CryptBridge: traffic with the clouds   14:02:11
+
+In total now:  ↑ up 4.2 MB/s   ↓ down 18.0 MB/s
+
+Films (pCloud)
+  ↑ Uploading       4.2 MB/s   2 files, 3 more waiting
+      ↑ Holiday 2026.mkv                41 %    1.0 GB of   2.4 GB    3.1 MB/s
+      ↑ Notes.pdf                       68 %    2.2 MB of   3.1 MB    1.1 MB/s
+  ↓ Downloading    18.0 MB/s   1 file
+      ↓ The big film.mkv                12 %    2.9 GB of  24.1 GB   18.0 MB/s
+  Done lately (newest first):
+      ↑ 13:58  Photos.zip                                 812.4 MB
+      ↓ 13:41  Series S01E01.mkv                            1.9 GB
+  Since the vault started: 7.4 GB moved in 12 files
+```
+
+For every vault it shows:
+
+- **↑ Uploading:** the files on their way to the cloud, with progress and speed, and how many more wait
+  in the cache for their turn.
+- **↓ Downloading:** what comes from the cloud right now, for a video player or the desktop.
+- **Done lately:** the last five finished transfers with their time. One that failed is marked with
+  ✗ and the cloud's reason.
+- **Since the vault started:** everything moved since the vault's last start (a restart of the server or
+  of CryptBridge starts it from zero).
+- For a vault that is switched off or not running: how many files still wait for their upload.
+
+The names are the real names of your files: the view only runs on the server, for your desktop user and
+root, and nothing of it leaves the server. It works over SSH as well as in the desktop, also with
+Sunshine/Moonlight or remote desktop: just open a terminal or the *CryptBridge* icon.
+
+> [!NOTE]
+> **After the update to 0.15.0, run the setup once** (see [Updating the server](#updating-the-server)).
+> Until then the view says *running, but without the traffic view yet*: the vaults need the new
+> settings of their services.
+
+How it works: every vault's rclone listens for questions on a socket in `/run/cryptbridge/NUMBER/`, a
+folder that only your desktop user (who runs the vault and holds its keys anyway) and root may enter. So
+it needs no password and no network port. The view only asks; it changes nothing.
 
 ## Ports 80 and 443 for a website
 
@@ -197,6 +248,7 @@ Your files stay in the cloud the whole time; the servers only pass them through.
 | Keys | paste the transfer block and type its code, or enter everything by hand (pCloud only); the sign-in is kept in `/etc/cryptbridge/rclone/`, one file per vault, where rclone may renew it (Google Drive, OneDrive and Dropbox do so about every hour; MEGA's sign-in is a session that needs no renewal) |
 | Check | keys tested against your vault; the check code must equal the one in the Windows program |
 | Vaults | each mounted at `~/CryptBridge/NAME` for your desktop user, with a service (`rclone-mount-1.service`, `-2` ...) and a cache of its own, so one vault can be off or fail while the others keep running |
+| Traffic view | every vault's rclone answers questions about what it moves on a socket in `/run/cryptbridge/NUMBER/`, which only your desktop user and root may enter (for `cryptbridge traffic`) |
 | Streaming | WebDAV for your video player serves `~/CryptBridge`, read-only (`rclone-webdav.service`), behind Caddy with HTTPS; if rclone crashes, the service comes back by itself |
 | Firewall | allows 80/443 in ufw (also when ufw stays off, so they are open once it is switched on later), and keeps your SSH and remote-desktop ports open before switching ufw on |
 | Protection | the streaming access is read-only, so a guessed password cannot delete anything; repeated wrong passwords are blocked by fail2ban |
