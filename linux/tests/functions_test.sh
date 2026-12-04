@@ -791,6 +791,36 @@ before=$failures
 )
 failures=$((failures + $?))
 
+# --- tray icon: only with a desktop, started with it, kept off if switched off --
+(
+	CB_USER="$(id -un)" CB_GROUP="$(id -gn)" CB_HOME="$CB_TEST_ROOT/home/tray"
+	mkdir -p "$CB_HOME"
+	started=0
+	start_tray_in_sessions() { started=$((started + 1)); }
+	before=$failures
+	setup_tray >/dev/null 2>&1
+	[[ ! -e "$TRAY_FILE" && ! -e "$(tray_autostart)" && $started == 0 ]] && r=none || r=written
+	check "tray: no desktop, no tray icon" none "$r"
+	mkdir -p "$ROOT/usr/share/xsessions" && : >"$ROOT/usr/share/xsessions/xfce.desktop"
+	setup_tray >/dev/null 2>&1
+	[[ -x "$TRAY_FILE" && $started == 1 ]] && grep -qx "Exec=/usr/bin/python3 $TRAY_FILE" "$(tray_autostart)" && r=written || r=missing
+	check "tray: with a desktop, written, started now and with the desktop" written "$r"
+	python3 -c 'import ast, sys; ast.parse(open(sys.argv[1]).read())' "$TRAY_FILE" && r=python || r=broken
+	check "tray: the program is valid Python" python "$r"
+	out="$(printf '%s' "$traffic_fixture" | python3 "$TRAY_FILE" --summary)"
+	check "tray: the tooltip, as the traffic view counts" \
+		$'CryptBridge\n↑ 64 kB/s, 1 file on the way, 5 waiting\n↓ 3.5 MB/s, 1 file on the way' "$out"
+	out="$(printf '%s' '[{"name":"V","cloud":"pCloud","state":"failed","waiting":0}]' | python3 "$TRAY_FILE" --summary)"
+	check "tray: a vault that does not run is named" $'CryptBridge\n↑ 0 B/s\n↓ 0 B/s\n! V: not running' "$out"
+	printf 'Hidden=true\n' >>"$(tray_autostart)"
+	setup_tray >/dev/null 2>&1
+	grep -qx 'Hidden=true' "$(tray_autostart)" && ((started == 1)) && r=off || r=on
+	check "tray: switched off in the desktop's autostart, it stays off" off "$r"
+	rm -rf "$ROOT/usr/share/xsessions"
+	exit $((failures - before))
+)
+failures=$((failures + $?))
+
 # --- default_command: the installed command opens the menu ------------------
 # The texts say "run cryptbridge" for the menu; the downloaded setup.sh (run
 # again to update a server) must still set up.

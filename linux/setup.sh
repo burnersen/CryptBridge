@@ -18,6 +18,7 @@
 #   sudo bash setup.sh            set up or change CryptBridge
 #   cryptbridge                   menu: status, vaults, streaming settings, restart, ...
 #   cryptbridge traffic           live: what goes up to and down from the clouds
+#   cryptbridge tray              the same as a tray icon in the desktop (starts with it)
 #   sudo cryptbridge vault add    add a vault (transfer block from the Windows program)
 #   sudo cryptbridge uninstall    remove CryptBridge (keeps your files in the cloud)
 
@@ -25,7 +26,7 @@ set -Eeuo pipefail
 # Tool output is parsed below; it must not depend on the system language.
 export LC_ALL=C
 
-readonly CRYPTBRIDGE_VERSION="0.15.0"
+readonly CRYPTBRIDGE_VERSION="0.16.0"
 # The one rclone CryptBridge uses: everything is tested with exactly this
 # version, and the Windows program pins the same one. The checksums are those
 # of rclone's official ZIP files, from rclone's PGP-signed SHA256SUMS list.
@@ -96,6 +97,11 @@ readonly RC_RUN_DIR="$ROOT/run/cryptbridge"
 readonly TRAFFIC_REFRESH=2
 # How many finished transfers the live view lists per vault.
 readonly TRAFFIC_DONE_SHOWN=5
+# The tray icon of the desktop (see setup_tray): a Python program, started
+# with the desktop of the desktop user.
+readonly TRAY_FILE="$ROOT/usr/local/lib/cryptbridge/tray.py"
+readonly TRAY_AUTOSTART_NAME="cryptbridge-tray.desktop"
+readonly TRAY_PACKAGES="python3-gi gir1.2-gtk-3.0 python3-gi-cairo"
 readonly CHECK_FILE=".cryptbridge-vault"
 # A vault's name is the name of its folder; see valid_vault_name.
 readonly VAULT_NAME_MAX=60
@@ -333,8 +339,13 @@ install_packages() {
 	export DEBIAN_FRONTEND=noninteractive
 	apt_update
 	# Installed one by one: a single unknown package must not stop the others.
-	local package status
-	for package in ca-certificates curl unzip jq openssl fuse3 ufw fail2ban apache2-utils; do
+	local package status packages="ca-certificates curl unzip jq openssl fuse3 ufw fail2ban apache2-utils"
+	# The tray icon needs GTK for Python, but only where there is a desktop:
+	# a server without one gets no graphics libraries for it.
+	if has_desktop; then
+		packages+=" $TRAY_PACKAGES"
+	fi
+	for package in $packages; do
 		# Read into a variable: "| grep -q" can fail falsely under pipefail.
 		status="$(dpkg-query -W -f='${Status}' "$package" 2>/dev/null || true)"
 		if [[ "$status" != "install ok installed" ]]; then
@@ -2113,6 +2124,651 @@ setup_desktop() {
 	# is opened: exclude the vault from the video thumbnailers.
 	exclude_from_thumbnails
 	ok "Icons on the desktop, bookmark in the file manager"
+	setup_tray
+}
+
+# has_desktop — whether this server has a graphical desktop (XFCE over
+# remote desktop, say): it lists the sessions one can sign in to.
+has_desktop() {
+	compgen -G "$ROOT/usr/share/xsessions/*.desktop" >/dev/null ||
+		compgen -G "$ROOT/usr/share/wayland-sessions/*.desktop" >/dev/null
+}
+
+# tray_autostart — the autostart file of the tray icon in the desktop user's
+# home: the desktop starts the icon in every session of the user, on the
+# screen, over Sunshine/Moonlight and over remote desktop.
+tray_autostart() { printf '%s/.config/autostart/%s' "$CB_HOME" "$TRAY_AUTOSTART_NAME"; }
+
+# setup_tray — writes the tray icon and starts it with the desktop. Someone
+# who switched it off in the desktop's own autostart settings (they write
+# "Hidden=true" into the file) keeps it switched off. The icon starts at once
+# in every desktop session of the user that runs now.
+setup_tray() {
+	if ! has_desktop; then
+		info "No desktop on this server: no tray icon (the traffic view is in the menu: cryptbridge traffic)."
+		return 0
+	fi
+	install -d -m 0755 "$(dirname "$TRAY_FILE")"
+	write_tray_program >"$TRAY_FILE.new"
+	chmod 0755 "$TRAY_FILE.new"
+	mv -f "$TRAY_FILE.new" "$TRAY_FILE"
+	local autostart
+	autostart="$(tray_autostart)"
+	if grep -qsx 'Hidden=true' "$autostart"; then
+		info "Tray icon: switched off in the desktop's autostart settings, it stays off."
+		return 0
+	fi
+	install -d -m 0755 -o "$CB_USER" -g "$CB_GROUP" "$CB_HOME/.config" "$(dirname "$autostart")"
+	cat >"$autostart" <<EOF
+[Desktop Entry]
+Type=Application
+Name=CryptBridge tray icon
+Comment=What goes up to and down from the clouds
+Exec=/usr/bin/python3 $TRAY_FILE
+Icon=network-transmit-receive
+Terminal=false
+X-GNOME-Autostart-enabled=true
+EOF
+	chown "$CB_USER:$CB_GROUP" "$autostart"
+	chmod 0644 "$autostart"
+	start_tray_in_sessions
+	ok "Tray icon: starts with the desktop, shows what goes up and down"
+}
+
+# stop_tray — ends the tray icons of the desktop user, in all sessions.
+stop_tray() {
+	pkill -u "$CB_USER" -f "$TRAY_FILE" >/dev/null 2>&1 || return 0
+	sleep 1 # the old icon lets go of its session
+}
+
+# start_tray_in_sessions — (re)starts the tray icon in every desktop session
+# of the desktop user that runs now, so that an update shows at once: one
+# panel per session, whose environment says where its screen is.
+start_tray_in_sessions() {
+	stop_tray
+	local pid environ name value display xauthority bus runtime
+	for pid in $(pgrep -u "$CB_USER" -x xfce4-panel 2>/dev/null || true); do
+		environ="/proc/$pid/environ"
+		[[ -r "$environ" ]] || continue
+		display="" xauthority="" bus="" runtime=""
+		while IFS='=' read -r -d '' name value; do
+			case "$name" in
+			DISPLAY) display="$value" ;;
+			XAUTHORITY) xauthority="$value" ;;
+			DBUS_SESSION_BUS_ADDRESS) bus="$value" ;;
+			XDG_RUNTIME_DIR) runtime="$value" ;;
+			esac
+		done <"$environ"
+		[[ -n "$display" ]] || continue
+		runuser -u "$CB_USER" -- env HOME="$CB_HOME" DISPLAY="$display" XAUTHORITY="$xauthority" \
+			DBUS_SESSION_BUS_ADDRESS="$bus" XDG_RUNTIME_DIR="$runtime" \
+			setsid -f /usr/bin/python3 "$TRAY_FILE" >/dev/null 2>&1 </dev/null || true
+	done
+}
+
+# start_tray — "cryptbridge tray": starts the icon in this desktop session.
+start_tray() {
+	[[ -f "$TRAY_FILE" ]] || die "The tray icon is not installed yet. Run the setup once:  sudo cryptbridge setup"
+	[[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]] || die "No desktop here: start it in a terminal of the desktop, or use:  cryptbridge traffic"
+	setsid -f /usr/bin/python3 "$TRAY_FILE" >/dev/null 2>&1 </dev/null
+	ok "Tray icon started (once per desktop session; it also starts with the desktop)."
+}
+
+# write_tray_program — the tray icon, a Python program for GTK 3. It only
+# shows what "cryptbridge traffic --json" reports.
+write_tray_program() {
+	cat <<'PYTHON_TRAY'
+#!/usr/bin/env python3
+# CryptBridge (https://github.com/burnersen/CryptBridge)
+# Copyright (C) 2026 burnersen
+# SPDX-License-Identifier: GPL-3.0-only
+#
+# CryptBridge tray icon for the Linux desktop: what goes up to the clouds and
+# what comes down, at a glance. Written by the setup (setup.sh) and started
+# with the desktop (autostart), in every session of the desktop user: on the
+# screen itself, over Sunshine/Moonlight and over remote desktop alike.
+#
+# It only shows what "cryptbridge traffic --json" reports, every two
+# seconds, and changes nothing. The icon: an arrow up (green while files go
+# up, amber while files wait for it) and an arrow down (blue while files come
+# down); a red dot when a vault does not run. Hovering shows the speeds, a
+# click opens the details, the right mouse button a menu.
+#
+#   python3 tray.py               the tray icon
+#   python3 tray.py --summary     reads traffic JSON on stdin, prints the tooltip (tests)
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+
+# The tests point it elsewhere; it runs as the user anyway.
+COMMAND = os.environ.get("CRYPTBRIDGE_COMMAND", "/usr/local/sbin/cryptbridge")
+SETTINGS = "/etc/cryptbridge/settings"
+REFRESH_SECONDS = 2
+REMOTE = "cbvault:"
+DONE_SHOWN = 3
+
+UP_COLOUR = (0.18, 0.63, 0.29)  # green: files go up
+WAIT_COLOUR = (0.90, 0.60, 0.10)  # amber: files wait for their upload
+DOWN_COLOUR = (0.20, 0.47, 0.85)  # blue: files come down
+IDLE_COLOUR = (0.55, 0.55, 0.55)  # grey: nothing moves
+ALERT_COLOUR = (0.85, 0.20, 0.18)  # red: a vault does not run
+
+
+# --- what the numbers say (no GTK needed, so the tests can run anywhere) ----
+
+
+def size(n):
+    n = float(n or 0)
+    for limit, unit in ((1e12, "TB"), (1e9, "GB"), (1e6, "MB")):
+        if n >= limit:
+            return "%.1f %s" % (n / limit, unit)
+    if n >= 1e3:
+        return "%d kB" % (n // 1e3)
+    return "%d B" % n
+
+
+def rate(n):
+    return size(n) + "/s"
+
+
+def files(n):
+    return "1 file" if n == 1 else "%d files" % n
+
+
+def uploads(vault):
+    return [t for t in vault.get("stats", {}).get("transferring") or [] if t.get("dstFs") == REMOTE]
+
+
+def downloads(vault):
+    return [
+        t
+        for t in vault.get("stats", {}).get("transferring") or []
+        if t.get("srcFs") == REMOTE and t.get("dstFs") != REMOTE
+    ]
+
+
+def speed(transfers):
+    return sum(t.get("speed") or 0 for t in transfers)
+
+
+def waiting(vault):
+    """Files waiting for their upload, besides those on their way."""
+    if vault.get("state") != "running":
+        return int(vault.get("waiting") or 0)
+    cache = vault.get("vfs", {}).get("diskCache") or {}
+    more = (cache.get("uploadsQueued") or 0) + (cache.get("uploadsInProgress") or 0) - len(uploads(vault))
+    return max(more, 0)
+
+
+def finished(vault):
+    done = [t for t in vault.get("finished", {}).get("transferred") or [] if t.get("what") != "checking"]
+    return list(reversed(done))[:DONE_SHOWN]
+
+
+def totals(vaults):
+    running = [v for v in vaults if v.get("state") == "running"]
+    return {
+        "up": speed([t for v in running for t in uploads(v)]),
+        "down": speed([t for v in running for t in downloads(v)]),
+        "uploads": sum(len(uploads(v)) for v in running),
+        "downloads": sum(len(downloads(v)) for v in running),
+        "waiting": sum(waiting(v) for v in vaults),
+        "problems": [v["name"] for v in vaults if v.get("state") in ("failed", "silent", "denied")],
+    }
+
+
+def state_text(vault):
+    return {
+        "off": "switched off",
+        "failed": "not running",
+        "noview": "running, without the traffic view yet: run sudo cryptbridge setup once",
+        "silent": "running, but it did not answer just now",
+        "denied": "only the desktop user and root may see this",
+    }.get(vault.get("state"), "")
+
+
+def summary(vaults):
+    """The tooltip of the icon."""
+    if vaults is None:
+        return "CryptBridge\nThe traffic cannot be read right now."
+    if not vaults:
+        return "CryptBridge\nNo vault on this server yet."
+    t = totals(vaults)
+    up = "↑ %s" % rate(t["up"])
+    if t["uploads"]:
+        up += ", %s on the way" % files(t["uploads"])
+    if t["waiting"]:
+        up += ", %d waiting" % t["waiting"]
+    down = "↓ %s" % rate(t["down"])
+    if t["downloads"]:
+        down += ", %s on the way" % files(t["downloads"])
+    lines = ["CryptBridge", up, down]
+    for name in t["problems"]:
+        lines.append("! %s: not running" % name)
+    return "\n".join(lines)
+
+
+def icon_state(vaults):
+    """(up colour, down colour, alert) for the icon."""
+    if vaults is None:
+        return IDLE_COLOUR, IDLE_COLOUR, True
+    t = totals(vaults)
+    if t["uploads"]:
+        up = UP_COLOUR
+    elif t["waiting"]:
+        up = WAIT_COLOUR
+    else:
+        up = IDLE_COLOUR
+    down = DOWN_COLOUR if t["downloads"] else IDLE_COLOUR
+    return up, down, bool(t["problems"])
+
+
+def clock(stamp):
+    """"2026-12-04T11:37:48.72Z" in local time, "11:37"."""
+    import datetime
+
+    try:
+        when = datetime.datetime.fromisoformat((stamp or "").split(".")[0].replace("Z", "") + "+00:00")
+        return when.astimezone().strftime("%H:%M")
+    except ValueError:
+        return ""
+
+
+def read_traffic():
+    """What "cryptbridge traffic --json" reports, or None."""
+    try:
+        out = subprocess.run(
+            [COMMAND, "traffic", "--json"], capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL
+        )
+        if out.returncode != 0:
+            return None
+        return json.loads(out.stdout or "[]")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+# --- the tray icon -----------------------------------------------------------
+
+
+def only_one():
+    """One icon per desktop session: the screen and a remote desktop have a
+    display each, and each gets its icon once, however often it is started."""
+    import fcntl
+
+    # Not from the environment: a start by hand and one by the desktop may
+    # see different ones. ":10" and ":10.0" are the same screen.
+    folder = "/run/user/%d" % os.getuid()
+    if not os.path.isdir(folder):
+        folder = "/tmp"
+    display = os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY") or ""
+    display = display.rsplit(".", 1)[0] if display.rsplit(".", 1)[-1].isdigit() and "." in display else display
+    display = display.replace("/", "_")
+    lock = open(os.path.join(folder, "cryptbridge-tray-%d%s.lock" % (os.getuid(), display)), "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        sys.exit(0)  # already there
+    return lock  # held as long as the icon runs
+
+
+def run_tray():
+    import threading
+    import warnings
+
+    import gi
+
+    gi.require_version("Gtk", "3.0")
+    gi.require_version("Gdk", "3.0")
+    import cairo
+    from gi.repository import Gdk, GLib, Gtk
+
+    # Gtk.StatusIcon is deprecated in GTK 3 but the one tray icon that the
+    # XFCE panel shows with a tooltip and a left click of its own.
+    warnings.filterwarnings("ignore", category=DeprecationWarning)
+
+    css = Gtk.CssProvider()
+    css.load_from_data(
+        b"""
+        .cb-card { padding: 14px 16px; }
+        .cb-title { font-weight: bold; font-size: 115%; }
+        .cb-vault { font-weight: bold; margin-top: 8px; }
+        .cb-muted { opacity: 0.7; }
+        .cb-up { color: #2ea14a; font-weight: bold; }
+        .cb-down { color: #3378d9; font-weight: bold; }
+        .cb-alert { color: #d9332e; }
+        progressbar.cb-up progress { background-color: #2ea14a; border-color: #2ea14a; }
+        progressbar.cb-down progress { background-color: #3378d9; border-color: #3378d9; }
+        progressbar trough, progressbar progress { min-height: 4px; }
+        """
+    )
+    Gtk.StyleContext.add_provider_for_screen(
+        Gdk.Screen.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+    )
+
+    def draw_icon(px, up_colour, down_colour, alert):
+        surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, px, px)
+        cr = cairo.Context(surface)
+        cr.scale(px / 24.0, px / 24.0)
+        # Arrow up on the left, arrow down on the right.
+        for x, colour, pointing_up in ((7, up_colour, True), (17, down_colour, False)):
+            cr.set_source_rgb(*colour)
+            tip, base = (2.5, 21.5) if pointing_up else (21.5, 2.5)
+            head = 9.5 if pointing_up else 14.5
+            cr.move_to(x, tip)
+            cr.line_to(x + 5.5, head)
+            cr.line_to(x + 2.2, head)
+            cr.line_to(x + 2.2, base)
+            cr.line_to(x - 2.2, base)
+            cr.line_to(x - 2.2, head)
+            cr.line_to(x - 5.5, head)
+            cr.close_path()
+            cr.fill()
+        if alert:
+            cr.set_source_rgb(1, 1, 1)
+            cr.arc(19, 19, 5, 0, 6.2832)
+            cr.fill()
+            cr.set_source_rgb(*ALERT_COLOUR)
+            cr.arc(19, 19, 4, 0, 6.2832)
+            cr.fill()
+        return Gdk.pixbuf_get_from_surface(surface, 0, 0, px, px)
+
+    def label(text, *classes, xalign=0.0, ellipsize=False, width=None):
+        widget = Gtk.Label(label=text, xalign=xalign)
+        for name in classes:
+            widget.get_style_context().add_class(name)
+        if ellipsize:
+            from gi.repository import Pango
+
+            widget.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+            widget.set_hexpand(True)
+        if width:
+            widget.set_width_chars(width)
+        return widget
+
+    class Tray:
+        def __init__(self):
+            self.vaults = []
+            self.busy = False
+            self.size = 22
+            self.icon = Gtk.StatusIcon()
+            self.icon.set_title("CryptBridge")
+            self.icon.set_name("cryptbridge-tray")
+            self.icon.connect("activate", lambda _: self.toggle())
+            self.icon.connect("popup-menu", self.menu)
+            self.icon.connect("size-changed", self.resized)
+            self.window = None
+            self.closed_at = 0.0
+            self.show()
+            self.refresh()
+            GLib.timeout_add_seconds(REFRESH_SECONDS, self.refresh)
+
+        # Reading runs in a thread of its own: the panel must never wait.
+        def refresh(self):
+            if not self.busy:
+                self.busy = True
+                threading.Thread(target=self.read, daemon=True).start()
+            return True
+
+        def read(self):
+            vaults = read_traffic()
+            GLib.idle_add(self.update, vaults)
+
+        def update(self, vaults):
+            self.busy = False
+            self.vaults = vaults
+            self.show()
+            if self.window is not None:
+                self.fill_window()
+            return False
+
+        def resized(self, _icon, px):
+            self.size = max(int(px), 16)
+            self.show()
+            return True
+
+        def show(self):
+            self.icon.set_from_pixbuf(draw_icon(self.size, *icon_state(self.vaults)))
+            self.icon.set_tooltip_text(summary(self.vaults))
+
+        # --- the details window, opened with a click on the icon ---------
+        def toggle(self):
+            if self.window is not None:
+                self.close()
+                return
+            # A click on the icon first takes the focus from the open window,
+            # which closes it: that click must not open it again at once.
+            if time.monotonic() - self.closed_at < 0.4:
+                return
+            self.window = Gtk.Window(title="CryptBridge: traffic")
+            self.window.set_decorated(False)
+            self.window.set_resizable(False)
+            self.window.set_skip_taskbar_hint(True)
+            self.window.set_skip_pager_hint(True)
+            self.window.set_keep_above(True)
+            self.window.set_type_hint(Gdk.WindowTypeHint.DIALOG)
+            self.window.connect("focus-out-event", lambda *_: self.close())
+            self.window.connect("key-press-event", self.key)
+            frame = Gtk.Frame()
+            self.window.add(frame)
+            self.box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            self.box.get_style_context().add_class("cb-card")
+            self.box.set_size_request(440, -1)
+            frame.add(self.box)
+            self.fill_window()
+            self.window.show_all()
+            self.place()
+            self.window.present()
+
+        def key(self, _window, event):
+            if event.keyval == Gdk.KEY_Escape:
+                self.close()
+
+        def close(self):
+            if self.window is not None:
+                window, self.window = self.window, None
+                window.destroy()
+                self.closed_at = time.monotonic()
+            return False
+
+        def place(self):
+            """Next to the icon, inside the screen."""
+            ok, screen, area, _orientation = self.icon.get_geometry()
+            width, height = self.window.get_size()
+            display = Gdk.Display.get_default()
+            if ok:
+                monitor = display.get_monitor_at_point(area.x, area.y)
+            else:
+                monitor = display.get_primary_monitor() or display.get_monitor(0)
+            work = monitor.get_workarea()
+            if not ok:
+                area = Gdk.Rectangle()
+                area.x, area.y = work.x + work.width, work.y
+                area.width = area.height = 0
+            x = min(max(area.x + area.width - width, work.x), work.x + work.width - width)
+            if area.y + area.height + height <= work.y + work.height:
+                y = area.y + area.height + 4  # panel at the top
+            else:
+                y = area.y - height - 4  # panel at the bottom
+            self.window.move(x, max(y, work.y))
+
+        def fill_window(self):
+            for child in self.box.get_children():
+                child.destroy()
+            add = self.box.pack_start
+            head = Gtk.Box(spacing=8)
+            head.pack_start(label("CryptBridge: traffic with the clouds", "cb-title"), True, True, 0)
+            close = Gtk.Button(label="×")
+            close.set_relief(Gtk.ReliefStyle.NONE)
+            close.set_tooltip_text("Close (Esc)")
+            close.connect("clicked", lambda _: self.close())
+            head.pack_end(close, False, False, 0)
+            add(head, False, False, 0)
+            if self.vaults is None:
+                add(label("The traffic cannot be read right now.", "cb-alert"), False, False, 0)
+            elif not self.vaults:
+                add(label("No vault on this server yet.", "cb-muted"), False, False, 0)
+            else:
+                t = totals(self.vaults)
+                line = Gtk.Box(spacing=16)
+                line.pack_start(label("↑ up  %s" % rate(t["up"]), "cb-up"), False, False, 0)
+                line.pack_start(label("↓ down  %s" % rate(t["down"]), "cb-down"), False, False, 0)
+                add(line, False, False, 0)
+                for vault in self.vaults:
+                    self.fill_vault(vault)
+            add(Gtk.Separator(), False, False, 6)
+            foot = Gtk.Box(spacing=8)
+            terminal = Gtk.Button(label="Full view in a terminal")
+            terminal.connect("clicked", lambda _: (self.close(), open_terminal()))
+            folder = Gtk.Button(label="Open the vaults")
+            folder.connect("clicked", lambda _: (self.close(), open_folder()))
+            foot.pack_end(terminal, False, False, 0)
+            foot.pack_end(folder, False, False, 0)
+            add(foot, False, False, 0)
+            self.box.show_all()
+            if self.window is not None:
+                self.window.resize(1, 1)  # shrink to what it shows now
+
+        def fill_vault(self, vault):
+            add = self.box.pack_start
+            add(label("%s (%s)" % (vault.get("name", "?"), vault.get("cloud", "?")), "cb-vault"), False, False, 0)
+            text = state_text(vault)
+            if text:
+                alert = vault.get("state") in ("failed", "silent", "denied")
+                add(label(text, "cb-alert" if alert else "cb-muted"), False, False, 0)
+            if vault.get("state") != "running":
+                if waiting(vault):
+                    add(label("↑ %s waiting for the upload" % files(waiting(vault)), "cb-muted"), False, False, 0)
+                return
+            up, down, more = uploads(vault), downloads(vault), waiting(vault)
+            if not up and not down and not more:
+                add(label("Nothing goes up or down right now.", "cb-muted"), False, False, 0)
+            if up or more:
+                text = "↑ Uploading  %s   %s" % (rate(speed(up)), files(len(up)))
+                if more:
+                    text += ", %d more waiting" % more
+                add(label(text, "cb-up"), False, False, 0)
+                for t in up:
+                    self.fill_transfer(t, "cb-up")
+            if down:
+                add(label("↓ Downloading  %s   %s" % (rate(speed(down)), files(len(down))), "cb-down"), False, False, 0)
+                for t in down:
+                    self.fill_transfer(t, "cb-down")
+            cache = vault.get("vfs", {}).get("diskCache") or {}
+            if cache.get("outOfSpace"):
+                add(label("The cache is full: uploads wait until there is room.", "cb-alert"), False, False, 0)
+            done = finished(vault)
+            if done:
+                add(label("Done lately", "cb-muted"), False, False, 2)
+                for t in done:
+                    row = Gtk.Box(spacing=8)
+                    failed = bool(t.get("error"))
+                    arrow = "✗" if failed else ("↑" if t.get("dstFs") == REMOTE else "↓")
+                    style = "cb-alert" if failed else ("cb-up" if arrow == "↑" else "cb-down")
+                    row.pack_start(label(arrow, style), False, False, 0)
+                    row.pack_start(label(clock(t.get("completed_at")), "cb-muted"), False, False, 0)
+                    row.pack_start(label(t.get("name", ""), ellipsize=True), True, True, 0)
+                    info = "failed" if failed else size(t.get("size") or t.get("bytes"))
+                    row.pack_start(label(info, "cb-muted", xalign=1.0), False, False, 0)
+                    if failed:
+                        row.set_tooltip_text(t.get("error"))
+                    add(row, False, False, 0)
+            if not vault.get("stats", {}).get("bytes"):
+                return
+            add(
+                label(
+                    "Since the vault started: %s moved in %s"
+                    % (size(vault.get("stats", {}).get("bytes")), files(vault.get("stats", {}).get("transfers") or 0)),
+                    "cb-muted",
+                ),
+                False,
+                False,
+                2,
+            )
+
+        def fill_transfer(self, t, style):
+            row = Gtk.Box(spacing=8)
+            row.pack_start(label(t.get("name", ""), ellipsize=True), True, True, 0)
+            row.pack_start(
+                label("%s of %s   %s" % (size(t.get("bytes")), size(t.get("size")), rate(t.get("speed"))), "cb-muted"),
+                False,
+                False,
+                0,
+            )
+            bar = Gtk.ProgressBar()
+            bar.set_fraction(min(max((t.get("percentage") or 0) / 100.0, 0.0), 1.0))
+            bar.get_style_context().add_class(style)
+            column = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            column.set_margin_start(18)
+            column.pack_start(row, False, False, 0)
+            column.pack_start(bar, False, False, 0)
+            self.box.pack_start(column, False, False, 1)
+
+        # --- the menu of the right mouse button ----------------------------
+        def menu(self, icon, button, when):
+            menu = Gtk.Menu()
+            for text, action in (
+                ("Show the traffic", self.toggle),
+                ("Full view in a terminal", open_terminal),
+                ("Open the vaults", open_folder),
+                (None, None),
+                ("Hide this icon until the next sign-in", Gtk.main_quit),
+            ):
+                if text is None:
+                    menu.append(Gtk.SeparatorMenuItem())
+                    continue
+                item = Gtk.MenuItem(label=text)
+                item.connect("activate", lambda _item, action=action: action())
+                menu.append(item)
+            menu.show_all()
+            menu.popup(None, None, Gtk.StatusIcon.position_menu, icon, button, when)
+            self.popup = menu  # kept, or it would be gone at once
+
+    def open_terminal():
+        for terminal in ("exo-open", "x-terminal-emulator", "xfce4-terminal", "gnome-terminal", "xterm"):
+            path = shutil.which(terminal)
+            if not path:
+                continue
+            if terminal == "exo-open":
+                args = [path, "--launch", "TerminalEmulator", COMMAND, "traffic"]
+            elif terminal == "gnome-terminal":
+                args = [path, "--", COMMAND, "traffic"]
+            else:
+                args = [path, "-e", "%s traffic" % COMMAND]
+            subprocess.Popen(args, start_new_session=True, stdin=subprocess.DEVNULL)
+            return
+
+    def open_folder():
+        # The settings file is written for bash (values quoted with %q), so
+        # bash reads it back.
+        folder = subprocess.run(
+            ["bash", "-c", '. "$1" 2>/dev/null; printf %s "${CB_MOUNT_DIR:-}"', "bash", SETTINGS],
+            capture_output=True,
+            text=True,
+        ).stdout or os.path.expanduser("~/CryptBridge")
+        subprocess.Popen(["xdg-open", folder], start_new_session=True, stdin=subprocess.DEVNULL)
+
+    Tray()
+    Gtk.main()
+
+
+def main():
+    if "--summary" in sys.argv[1:]:
+        print(summary(json.load(sys.stdin)))
+        return
+    if not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
+        sys.exit("cryptbridge tray: no desktop here (DISPLAY is not set)")
+    global LOCK
+    LOCK = only_one()  # held open as long as the icon runs
+    run_tray()
+
+
+if __name__ == "__main__":
+    main()
+PYTHON_TRAY
 }
 
 # write_launcher FILE NAME COMMENT EXEC ICON TERMINAL
@@ -2269,8 +2925,10 @@ format_traffic() {
 					| "      \($a) \(clock)  \(.name | rpad($namew + 13)) \(.size // .bytes // 0 | size | lpad(8))"
 					  + (if .error != "" then "  failed: \(.error)" else "" end))
 			  else empty end),
-			"  Since the vault started: \(.stats.bytes // 0 | size) moved in \(.stats.transfers // 0 | files(.))"
-			+ (if (.stats.errors // 0) > 0 then ", \(.stats.errors) errors (see the log)" else "" end)
+			(if (.stats.bytes // 0) > 0 or (.stats.errors // 0) > 0 then
+				"  Since the vault started: \(.stats.bytes // 0 | size) moved in \(.stats.transfers // 0 | files(.))"
+				+ (if (.stats.errors // 0) > 0 then ", \(.stats.errors) errors (see the log)" else "" end)
+			 else empty end)
 		 end),
 		"";
 	(map(select(.state == "running") | up | speed) | add // 0) as $upspeed
@@ -2294,12 +2952,17 @@ format_traffic() {
 	  end'
 }
 
-# show_traffic [--once] — what goes up to and down from the clouds, live: the
-# speed, the files on their way with their progress, the files waiting for
-# the upload and the latest finished ones. Refreshed until a key is pressed;
-# printed once with --once or when the output is no terminal.
+# show_traffic [--once|--json] — what goes up to and down from the clouds,
+# live: the speed, the files on their way with their progress, the files
+# waiting for the upload and the latest finished ones. Refreshed until a key
+# is pressed; printed once with --once or when the output is no terminal.
+# --json prints traffic_data once, for the tray icon.
 show_traffic() {
 	load_settings
+	if [[ "${1:-}" == "--json" ]]; then
+		traffic_data
+		return 0
+	fi
 	if [[ -z "$(vault_ids)" ]]; then
 		show_vaults
 		return 0
@@ -2309,14 +2972,21 @@ show_traffic() {
 		traffic_data | format_traffic full "$width" || warn "Could not read the traffic of the vaults."
 		return 0
 	fi
+	# No blinking: the screen is cleared once, then every update writes over
+	# the old one, line by line, and only clears what is left of it. The
+	# cursor is hidden meanwhile, and shown again however the view ends.
+	trap 'printf "\e[?25h\n"; exit 130' INT TERM
+	printf '\e[?25l\e[H\e[2J'
 	while true; do
 		width="$(tput cols 2>/dev/null || echo 80)"
-		# Gathered first, then the screen is cleared: no flicker while rclone answers.
 		text="$(traffic_data | format_traffic full "$width")" || text="Could not read the traffic of the vaults."
-		printf '\e[H\e[2J%sCryptBridge: traffic with the clouds%s   %s\n\n%s\n\n' \
-			"$BOLD" "$RESET" "$(date +%H:%M:%S)" "$text"
-		info "Updates every $TRAFFIC_REFRESH seconds. Press any key to go back."
+		text="$(printf '%sCryptBridge: traffic with the clouds%s   %s\n\n%s\n\n    Updates every %s seconds. Press any key to go back.' \
+			"$BOLD" "$RESET" "$(date +%H:%M:%S)" "$text" "$TRAFFIC_REFRESH")"
+		# "\e[K" ends every line: it clears the rest of the old, longer line.
+		printf '\e[H%s\e[K\e[J' "${text//$'\n'/$'\e[K\n'}"
 		if read -r -s -n 1 -t "$TRAFFIC_REFRESH" _ <"$TTY"; then
+			trap - INT TERM
+			printf '\e[?25h\n'
 			return 0
 		fi
 	done
@@ -2603,7 +3273,8 @@ uninstall() {
 	if [[ -n "${CB_HOME:-}" || -n "${CB_USER:-}" ]]; then
 		local home
 		home="$(getent passwd "${CB_USER:-}" | cut -d: -f6 || true)"
-		rm -f "$home"/*/cryptbridge-vault.desktop "$home"/*/cryptbridge.desktop
+		rm -f "$home"/*/cryptbridge-vault.desktop "$home"/*/cryptbridge.desktop "$home/.config/autostart/$TRAY_AUTOSTART_NAME"
+		[[ -z "${CB_USER:-}" ]] || stop_tray
 	fi
 	if confirm "Delete the cloud sign-in and the vault keys on this server ($CONF_DIR)?" n; then
 		rm -rf "$CONF_DIR"
@@ -2611,7 +3282,8 @@ uninstall() {
 	if confirm "Delete the cache ($CACHE_DIR)? Files not yet uploaded would be lost." n; then
 		rm -rf "$CACHE_DIR"
 	fi
-	rm -f "$SELF_INSTALLED"
+	rm -f "$SELF_INSTALLED" "$TRAY_FILE"
+	rmdir "$(dirname "$TRAY_FILE")" 2>/dev/null || true
 	ok "CryptBridge removed"
 }
 
@@ -2685,6 +3357,7 @@ main() {
 	menu) menu ;;
 	status) show_status ;;
 	traffic) show_traffic "${2:-}" ;;
+	tray) start_tray ;;
 	streaming)
 		case "${2:-}" in
 		"") show_streaming_settings ;;
@@ -2709,7 +3382,7 @@ main() {
 	uninstall) uninstall ;;
 	preflight) preflight "${2:-}" ;;
 	version) echo "$CRYPTBRIDGE_VERSION" ;;
-	*) die "Unknown command '$1'. Use: setup, menu, status, traffic, vault [add|on|off|delete], streaming [on|off], restart, uninstall, version" ;;
+	*) die "Unknown command '$1'. Use: setup, menu, status, traffic, tray, vault [add|on|off|delete], streaming [on|off], restart, uninstall, version" ;;
 	esac
 }
 

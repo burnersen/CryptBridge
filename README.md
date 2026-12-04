@@ -184,6 +184,8 @@ flowchart TB
 - **See what goes up and down**, live: `cryptbridge traffic` (or *Traffic* in the menu) shows for every
   vault which files go to the cloud and come from it, with speed and progress, how many still wait for
   their upload, and the latest finished ones. Over SSH, remote desktop or Sunshine/Moonlight alike.
+- **A tray icon in the server's desktop** shows the same at a glance, always in view: green arrow up
+  while files go to the cloud, blue arrow down while files come from it, a click for the details.
 
 How a vault gets onto the server, in four steps:
 

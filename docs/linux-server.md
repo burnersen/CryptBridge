@@ -23,6 +23,7 @@ Debian 12 and 13 as well (not tested there yet), with or without a desktop.
 - [More vaults](#more-vaults)
 - [The `cryptbridge` command](#the-cryptbridge-command)
 - [What goes up and down: the traffic view](#what-goes-up-and-down-the-traffic-view)
+- [The tray icon](#the-tray-icon)
 - [Ports 80 and 443 for a website](#ports-80-and-443-for-a-website)
 - [Updating the server](#updating-the-server)
 - [Video players](#video-players)
@@ -130,6 +131,7 @@ something is on its way, the status names it in one line, such as
 |---|---|
 | `cryptbridge` | open the menu |
 | `cryptbridge traffic` | what goes up to and down from the clouds, live ([below](#what-goes-up-and-down-the-traffic-view)) |
+| `cryptbridge tray` | start the [tray icon](#the-tray-icon) in this desktop session (it also starts with the desktop) |
 | `cryptbridge vault` | list the vaults with their check codes |
 | `sudo cryptbridge vault add` | add a vault, or renew one, with a transfer block |
 | `sudo cryptbridge vault on NAME` / `off NAME` | switch a vault on or off (put a name with spaces in quotes) |
@@ -143,7 +145,8 @@ something is on its way, the status names it in one line, such as
 
 Did your new files really get to the cloud, and is the film you watch coming down right now? Choose
 *5) Traffic* in the `cryptbridge` menu, or run `cryptbridge traffic`. The view updates itself every
-two seconds; any key takes you back.
+two seconds, in place and without blinking; any key takes you back. On a server with a desktop, the
+[tray icon](#the-tray-icon) shows the same at a glance.
 
 ```text
 CryptBridge: traffic with the clouds   14:02:11
@@ -185,6 +188,37 @@ Sunshine/Moonlight or remote desktop: just open a terminal or the *CryptBridge* 
 How it works: every vault's rclone listens for questions on a socket in `/run/cryptbridge/NUMBER/`, a
 folder that only your desktop user (who runs the vault and holds its keys anyway) and root may enter. So
 it needs no password and no network port. The view only asks; it changes nothing.
+
+## The tray icon
+
+On a server with a desktop (XFCE, say), the setup puts a small icon into the panel, next to the clock.
+It shows the traffic at a glance, always in view:
+
+<p align="center">
+  <img src="images/linux-tray.png" alt="The CryptBridge tray icon in the XFCE panel with its window open: up 4.2 MB/s and down 18.0 MB/s; in the vault Films (pCloud) two files go up with progress bars and three more wait, a film comes down, below the files done lately; the vault Backup is quiet, the vault Archive is switched off" width="462"><br>
+  <sub>The tray icon with its window open (made-up sample files).</sub>
+</p>
+
+- **The icon:** the arrow up turns **green** while files go up to the cloud and **amber** while files
+  wait for their upload; the arrow down turns **blue** while files come down. Both grey: nothing moves.
+  A **red dot**: a vault does not run.
+- **Hover** over it for the speeds and the number of files.
+- **Click** it for the details: every file on its way with a progress bar, the files done lately and
+  every vault's state. Click again, press Esc or click elsewhere to close it.
+- **Right-click** for the menu: the full view in a terminal, the folder of the vaults, or hiding the icon
+  until the next sign-in.
+
+It starts with your desktop, in every session of your desktop user: on the screen itself, over
+Sunshine/Moonlight and over remote desktop alike. If two sessions run at the same time, each has its
+icon. After the setup it appears at once in the sessions that run already. To start it by hand, run
+`cryptbridge tray` in a terminal of the desktop.
+
+To switch it off for good, untick *CryptBridge tray icon* in the desktop's autostart settings (XFCE:
+*Settings > Session and Startup > Application Autostart*). A new setup run keeps it off.
+
+On a server without a desktop, the setup skips the icon and installs nothing for it. The icon is a small
+Python program (`/usr/local/lib/cryptbridge/tray.py`) that only shows what `cryptbridge traffic`
+reports; it changes nothing and sends nothing anywhere.
 
 ## Ports 80 and 443 for a website
 
@@ -244,7 +278,7 @@ Your files stay in the cloud the whole time; the servers only pass them through.
 
 | Step | What happens |
 |---|---|
-| Packages | exactly the tested rclone 1.76.0 (checked against a checksum built into the setup; another version is replaced), Caddy from Ubuntu/Debian, fuse3, ufw, fail2ban, apache2-utils |
+| Packages | exactly the tested rclone 1.76.0 (checked against a checksum built into the setup; another version is replaced), Caddy from Ubuntu/Debian, fuse3, ufw, fail2ban, apache2-utils; with a desktop also python3-gi, gir1.2-gtk-3.0 and python3-gi-cairo for the tray icon |
 | Keys | paste the transfer block and type its code, or enter everything by hand (pCloud only); the sign-in is kept in `/etc/cryptbridge/rclone/`, one file per vault, where rclone may renew it (Google Drive, OneDrive and Dropbox do so about every hour; MEGA's sign-in is a session that needs no renewal) |
 | Check | keys tested against your vault; the check code must equal the one in the Windows program |
 | Vaults | each mounted at `~/CryptBridge/NAME` for your desktop user, with a service (`rclone-mount-1.service`, `-2` ...) and a cache of its own, so one vault can be off or fail while the others keep running |
@@ -252,6 +286,6 @@ Your files stay in the cloud the whole time; the servers only pass them through.
 | Streaming | WebDAV for your video player serves `~/CryptBridge`, read-only (`rclone-webdav.service`), behind Caddy with HTTPS; if rclone crashes, the service comes back by itself |
 | Firewall | allows 80/443 in ufw (also when ufw stays off, so they are open once it is switched on later), and keeps your SSH and remote-desktop ports open before switching ufw on |
 | Protection | the streaming access is read-only, so a guessed password cannot delete anything; repeated wrong passwords are blocked by fail2ban |
-| Desktop | icons *CryptBridge Vault* and *CryptBridge*, a file-manager bookmark, no film thumbnails |
+| Desktop | icons *CryptBridge Vault* and *CryptBridge*, a file-manager bookmark, no film thumbnails, and the tray icon (started with the desktop through `~/.config/autostart/cryptbridge-tray.desktop`) |
 
 Problems with the server? See [Troubleshooting](troubleshooting.md#linux-server).

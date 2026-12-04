@@ -50,6 +50,11 @@ that user, who runs the mount and holds its keys anyway, and root may reach it, 
 (`--rc-no-auth`) and no network port. The view only reads `core/stats`, `core/transferred` and
 `vfs/stats`; a transfer to `cbvault:` is an upload, one from it a download, as in the Windows program.
 
+The server's tray icon (`/usr/local/lib/cryptbridge/tray.py`, Python with GTK 3, written by the setup)
+runs `cryptbridge traffic --json` every two seconds, in a thread of its own so the panel never waits,
+and draws its icon with cairo. It uses `Gtk.StatusIcon`, which the XFCE panel shows with a tooltip and
+a click of its own. A lock in `/run/user/UID` per display keeps it to one icon per desktop session.
+
 `--no-modtime` is used for the server's WebDAV only. The drives keep real file dates: the clouds deliver
 them with every folder listing, so they cost nothing, and you can sort by date.
 
