@@ -66,6 +66,7 @@
 | A vault is missing in the video player | It is switched off or not running: run `cryptbridge` on the server. A vault that was just switched on or off can take 10 seconds to show up or disappear. |
 | No certificate on the server, log says `rateLimited` | Your provider's host name shares Let's Encrypt's weekly limit with all customers. Use a DuckDNS name or your own domain and run `sudo cryptbridge setup` again (keep the streaming account). |
 | Traffic view: "running, but without the traffic view yet" | The vault was started by CryptBridge 0.14 or older. Run the setup once: `sudo cryptbridge setup` (press Enter to keep everything as it is). |
+| No tray icon in the server's desktop | The panel needs a place for status icons: XFCE *Panel > Add New Items > Status Tray Plugin* (on most desktops it is there already). Then run `cryptbridge tray` in a terminal of the desktop. Switched it off in the autostart settings? Tick *CryptBridge tray icon* there again. |
 | Traffic view: "only … and root may see this" | Run it as the desktop user you named in the setup, or with `sudo cryptbridge traffic`. |
 | "This transfer block comes from a newer CryptBridge" | Download the current `setup.sh` and run it, see [Updating the server](linux-server.md#updating-the-server). |
 
