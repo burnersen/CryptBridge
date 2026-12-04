@@ -115,13 +115,21 @@ class PlayerTest(unittest.TestCase):
     def test_token_logic(self):
         clients = {"web1": {"key": KEY, "admin": True}, "reader": {"key": READER_KEY, "admin": False}}
         _, claims = player.check_token(token(), clients)
-        self.assertEqual(claims["path"], "/")
+        self.assertEqual(claims["paths"], ["/"])
         for bad, status in [("", 401), ("a.b", 401), (token(key=os.urandom(32)), 401), (token(client="nobody"), 401),
                             (token(ttl=-5), 403), (token(ttl=30 * 86400), 403), (token("a", ttl=7200), 403),
                             (token("a", client="reader", key=READER_KEY), 403)]:
             with self.assertRaises(player.Refused) as e:
                 player.check_token(bad, clients)
             self.assertEqual(e.exception.status, status, bad)
+        _, claims = player.check_token(token(path=["/Films/Series", "Backup", "/Films/Series"]), clients)
+        self.assertEqual(claims["paths"], ["/Backup", "/Films/Series"])
+        for bad in [[], [1], ["/x"] * (player.MAX_TOKEN_PATHS + 1)]:
+            with self.assertRaises(player.Refused):
+                player.check_token(token(path=bad), clients)
+        with self.assertRaises(player.Refused) as e:
+            player.check_token(token("a", path=["/Films"]), clients)  # admins see everything
+        self.assertEqual(e.exception.status, 403)
         tampered = token(path="/Films").split(".")
         tampered[1] = player.b64e(json.dumps({"s": "r", "p": "/", "e": int(time.time()) + 600}).encode())
         with self.assertRaises(player.Refused):
@@ -157,6 +165,48 @@ class PlayerTest(unittest.TestCase):
         self.assertNotIn(".hidden", names)
         self.assertEqual(self.request("GET", "/v1/list?path=/Backup", token(path="/Films"))[0], 403)
         self.assertEqual(self.request("GET", "/v1/list?path=/Films/../..", token())[0], 400)
+
+    def test_given_paths(self):
+        def claims(paths, mode="given"):
+            return {"mode": mode, "paths": paths}
+        film = claims(["/Films/movie.mkv"])
+        self.assertTrue(player.may_read(film, "/Films/movie.de.srt"))
+        self.assertTrue(player.may_read(film, "/Films/movie.vtt"))
+        self.assertFalse(player.may_read(film, "/Films/movie2.srt"))
+        self.assertFalse(player.may_read(film, "/Films/clip.bin"))
+        folder = claims(["/Films"])
+        self.assertTrue(player.may_read(folder, "/Films/clip.bin"))
+        self.assertFalse(player.may_read(folder, "/Films/Series/a.mkv"))  # a subfolder is not given with its parent
+        self.assertTrue(player.may_list_entry(folder, "/Films/clip.bin", False))
+        self.assertFalse(player.may_list_entry(folder, "/Films/Series", True))
+        self.assertEqual(player.may_list(claims(["/Films/Series"]), "/"), "some")
+        self.assertIsNone(player.may_list(claims(["/Films/Series"]), "/Backup"))
+        self.assertIsNone(player.may_list(claims(["/Films/movie.mkv"], "file"), "/Films"))
+        self.assertFalse(player.may_read(claims(["/Films"], "file"), "/Films/clip.bin"))
+
+        only = token(path=["/Films/Series"])
+        status, data = self.request("GET", "/v1/list?path=/", only)
+        self.assertEqual((status, [e["name"] for e in data["entries"]]), (200, ["Films"]))
+        status, data = self.request("GET", "/v1/list?path=/Films", only)
+        self.assertEqual([e["name"] for e in data["entries"]], ["Series"])  # on the way: no files of /Films
+        self.assertEqual(self.request("GET", "/v1/list?path=/Films/Series", only)[0], 200)
+        self.assertEqual(self.request("GET", "/v1/list?path=/Backup", only)[0], 403)
+        self.assertEqual(self.request("GET", "/v1/list?path=/Nowhere", only)[0], 403)  # no hint whether it exists
+        t = urllib.parse.quote(only)
+        self.assertEqual(self.request("GET", f"/v1/file/Films/clip.bin?t={t}")[0], 403)
+
+        films = token(path=["/Films"])
+        status, data = self.request("GET", "/v1/list?path=/Films", films)
+        names = [e["name"] for e in data["entries"]]
+        self.assertIn("clip.bin", names)
+        self.assertNotIn("Series", names)  # a folder that was not given stays hidden
+        self.assertEqual(self.request("GET", "/v1/list?path=/Films/Series", films)[0], 403)
+
+        one = urllib.parse.quote(player.sign("web1", KEY, {"s": "r", "f": "/Films/clip.bin", "e": int(time.time()) + 600}))
+        self.assertEqual(self.request("GET", f"/v1/file/Films/clip.bin?t={one}", raw=True)[0].status, 200)
+        self.assertEqual(self.request("GET", f"/v1/list?path=/Films&t={one}")[0], 403)
+        both = player.sign("web1", KEY, {"s": "r", "f": "/Films/clip.bin", "p": "/", "e": int(time.time()) + 600})
+        self.assertEqual(self.request("GET", "/v1/list?path=/", both)[0], 401)
 
     def test_file_and_ranges(self):
         t = urllib.parse.quote(token(path="/Films/clip.bin"))

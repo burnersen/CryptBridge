@@ -2566,9 +2566,18 @@ write_player_program() {
 # key of its own (HMAC-SHA256); every request needs one:
 #
 #   token   = ID "." base64url(JSON) "." base64url(HMAC(key, ID "." base64url(JSON)))
-#   JSON    = {"s": "r" (read) or "a" (admin), "p": path the token is for
-#              ("/" = all, a folder = everything below it), "e": expiry
-#              (Unix time), "u": the user's name (for the log only)}
+#   JSON    = {"s": "r" (read) or "a" (admin), "e": expiry (Unix time),
+#              "u": the user's name (for the log only), and one of:
+#     "p": "PATH"          everything below PATH ("/" = all; admins)
+#     "p": ["PATH", ...]   what an account may see: a folder in the list
+#                          gives the folder and the files in it, but none
+#                          of its subfolders unless they are in the list
+#                          too (a new folder stays hidden until it is
+#                          given); a file in the list gives that file
+#     "f": "PATH"          exactly one file (for <video src>, short URLs)
+#   A given file brings its subtitles along ("Film.de.srt" with "Film.mkv").
+#   A folder on the way to a given path can be listed, but shows only the
+#   entries on that way.
 #
 # GET  /v1/ping                 is the token good, what is allowed
 # GET  /v1/list?path=           a folder as JSON
@@ -2611,6 +2620,8 @@ MAX_ADMIN_TOKEN = 3600
 CHUNK = 1024 * 1024
 MAX_UPLOAD_PART = 64 * 1024 * 1024
 MAX_JSON = 1024 * 1024
+MAX_TOKEN_PATHS = 200
+SUBTITLE = re.compile(r"\.(srt|vtt|ass)$", re.IGNORECASE)
 JOBS_KEPT = 30
 NAME_MAX = 200
 
@@ -2681,8 +2692,18 @@ def check_token(token, clients, now=None):
         raise Refused(401, "wrong signature")
     if not isinstance(claims, dict):
         raise Refused(401, "no valid token")
-    scope, path, expiry = claims.get("s"), claims.get("p"), claims.get("e")
-    if scope not in ("r", "a") or not isinstance(path, str) or not isinstance(expiry, int):
+    scope, expiry = claims.get("s"), claims.get("e")
+    paths, one = claims.get("p"), claims.get("f")
+    if isinstance(paths, str) and one is None:
+        mode, paths = "deep", [paths]
+    elif isinstance(paths, list) and one is None:
+        mode = "given"
+    elif isinstance(one, str) and paths is None:
+        mode, paths = "file", [one]
+    else:
+        raise Refused(401, "no valid token")
+    if (scope not in ("r", "a") or not paths or len(paths) > MAX_TOKEN_PATHS
+            or not all(isinstance(p, str) for p in paths) or not isinstance(expiry, int)):
         raise Refused(401, "no valid token")
     if expiry < now:
         raise Refused(403, "token expired")
@@ -2690,7 +2711,10 @@ def check_token(token, clients, now=None):
         raise Refused(403, "token valid for too long")
     if scope == "a" and not client.get("admin"):
         raise Refused(403, "this player may only read")
-    return client, {"scope": scope, "path": clean_path(path), "user": str(claims.get("u", ""))[:60]}
+    paths = sorted({clean_path(p) for p in paths})
+    if scope == "a" and (mode != "deep" or paths != ["/"]):
+        raise Refused(403, "an admin token is for everything")
+    return client, {"scope": scope, "mode": mode, "paths": paths, "user": str(claims.get("u", ""))[:60]}
 
 
 def covers(token_path, path):
@@ -2698,6 +2722,51 @@ def covers(token_path, path):
     if token_path == "/":
         return True
     return path == token_path or path.startswith(token_path + "/")
+
+
+def subtitle_of(given, path):
+    """Whether path is a subtitle next to the file given ("Film.de.srt", "Film.vtt" with "Film.mkv")."""
+    if not SUBTITLE.search(path):
+        return False
+    folder, name = posixpath.split(path)
+    gfolder, gname = posixpath.split(given)
+    stem = posixpath.splitext(gname)[0]
+    return gfolder == folder and bool(stem) and name != gname and name.startswith(stem + ".")
+
+
+def may_read(claims, path):
+    """Whether the token allows the file at path (see the head of this file)."""
+    paths, mode = claims["paths"], claims["mode"]
+    if mode == "deep":
+        return any(covers(p, path) for p in paths)
+    if path in paths or any(subtitle_of(p, path) for p in paths):
+        return True
+    return mode == "given" and posixpath.dirname(path) in paths
+
+
+def on_way(paths, path):
+    """Whether path is a folder on the way to a given path."""
+    prefix = path.rstrip("/") + "/"
+    return any(p.startswith(prefix) for p in paths)
+
+
+def may_list(claims, path):
+    """None: the folder is not for this token; "all": all of it; "some":
+    only the entries the token allows (see may_list_entry)."""
+    paths, mode = claims["paths"], claims["mode"]
+    if mode == "deep":
+        return "all" if any(covers(p, path) for p in paths) else None
+    if mode == "file":
+        return None
+    if path in paths or on_way(paths, path):
+        return "some"
+    return None
+
+
+def may_list_entry(claims, path, is_dir):
+    if is_dir:
+        return path in claims["paths"] or on_way(claims["paths"], path)
+    return may_read(claims, path)
 
 
 # --- paths --------------------------------------------------------------------
@@ -3229,7 +3298,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def allowed(self, claims, path, admin=False):
         path = clean_path(path)
-        if not covers(claims["path"], path):
+        if not may_read(claims, path):
             raise Refused(403, "the token is not for this path")
         if is_hidden(path) and not (admin and in_trash(path)):
             raise Refused(404, "no such file")
@@ -3275,8 +3344,16 @@ class Handler(BaseHTTPRequestHandler):
                                 "ffmpeg": bool(shutil.which("ffmpeg")), "user": claims["user"]})
             elif route == "/v1/list":
                 claims = self.auth()
-                path = self.allowed(claims, self.param("path", "/"))
-                self.send_json({"path": path, "entries": self.service.store.list(path)})
+                path = clean_path(self.param("path", "/"))
+                if is_hidden(path):
+                    raise Refused(404, "no such folder")
+                reach = may_list(claims, path)
+                if reach is None:
+                    raise Refused(403, "the token is not for this path")
+                entries = self.service.store.list(path)
+                if reach == "some":
+                    entries = [e for e in entries if may_list_entry(claims, posixpath.join(path, e["name"]), e["dir"])]
+                self.send_json({"path": path, "entries": entries})
             elif route.startswith("/v1/file/"):
                 claims = self.auth()
                 path = self.allowed(claims, route[len("/v1/file"):], claims["scope"] == "a")

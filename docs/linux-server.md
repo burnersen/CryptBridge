@@ -231,8 +231,9 @@ reports; it changes nothing and sends nothing anywhere.
 Infuse and other players need an app. With [vault-player](https://github.com/burnersen/vault-player) your
 films also play **in any browser**, on the PC, the iPhone or the iPad: sign in on a web page, open a
 vault, click a film. Two kinds of accounts: **users** only watch, **administrators** also rename, move,
-upload, cut and delete files. No film goes through the web player's own web space: the browser fetches
-it straight from your server.
+upload, cut and delete files, and tick for every user which folders and films it may see (a folder made
+later stays hidden until it is ticked). No film goes through the web player's own web space: the browser
+fetches it straight from your server.
 
 There are two ways, choose one:
 
@@ -274,6 +275,8 @@ How it stays safe:
   **signed passes** that expire: 6 hours for watching, 15 minutes for changing files. The server checks
   every request; changing files needs a pass of an administrator **and** a pairing that allows it
   (`sudo cryptbridge player admin ADDRESS off` makes a web player read-only at once).
+- A user's passes carry the folders it was given; the server refuses everything else, also when asked
+  directly instead of through the page.
 - Only paired web pages may ask the server from a browser (CORS). Forged passes are counted by fail2ban
   like wrong passwords. The passes are removed from Caddy's log.
 - The player service (`cryptbridge-player.service`) listens on this server only, runs as your desktop
