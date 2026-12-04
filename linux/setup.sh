@@ -3631,6 +3631,9 @@ class Jobs:
                 jar.load(cookies, ignore_discard=True, ignore_expires=True)
             except (OSError, http.cookiejar.LoadError):
                 pass  # a broken line in the logins: load without them
+            for c in jar:
+                if c.expires == 0:  # 0 is "for the session" in cookies.txt; Python before 3.13 reads it as long expired
+                    c.expires, c.discard = None, True
         opener = urllib.request.build_opener(SafeRedirect(), urllib.request.HTTPCookieProcessor(jar))
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (CryptBridge player)", "Accept": "*/*"})
         try:
