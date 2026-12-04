@@ -43,6 +43,13 @@ In the Windows program, every cloud vault has a use that sets `--vfs-read-chunk-
 rclone's control API listens on `127.0.0.1` only, with a random password per start. The password reaches
 rclone through the environment, not the command line.
 
+On the server, every vault's mount has the control API too (`--rc`), for the traffic view
+(`cryptbridge traffic`): on a Unix socket, `/run/cryptbridge/NUMBER/rc.sock`, in a folder that systemd
+creates with mode 0700 for the desktop user (`RuntimeDirectory=`) and removes when the vault stops. Only
+that user, who runs the mount and holds its keys anyway, and root may reach it, so it has no password
+(`--rc-no-auth`) and no network port. The view only reads `core/stats`, `core/transferred` and
+`vfs/stats`; a transfer to `cbvault:` is an upload, one from it a download, as in the Windows program.
+
 `--no-modtime` is used for the server's WebDAV only. The drives keep real file dates: the clouds deliver
 them with every folder listing, so they cost nothing, and you can sort by date.
 

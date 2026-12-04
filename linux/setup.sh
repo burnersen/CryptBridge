@@ -17,6 +17,7 @@
 #
 #   sudo bash setup.sh            set up or change CryptBridge
 #   cryptbridge                   menu: status, vaults, streaming settings, restart, ...
+#   cryptbridge traffic           live: what goes up to and down from the clouds
 #   sudo cryptbridge vault add    add a vault (transfer block from the Windows program)
 #   sudo cryptbridge uninstall    remove CryptBridge (keeps your files in the cloud)
 
@@ -24,7 +25,7 @@ set -Eeuo pipefail
 # Tool output is parsed below; it must not depend on the system language.
 export LC_ALL=C
 
-readonly CRYPTBRIDGE_VERSION="0.14.0"
+readonly CRYPTBRIDGE_VERSION="0.15.0"
 # The one rclone CryptBridge uses: everything is tested with exactly this
 # version, and the Windows program pins the same one. The checksums are those
 # of rclone's official ZIP files, from rclone's PGP-signed SHA256SUMS list.
@@ -86,6 +87,15 @@ readonly VAULT_REMOTE="cbvault"
 # their titles; the same as in the Windows program.
 readonly -A SERVICE_TITLES=([pcloud]="pCloud" [drive]="Google Drive" [onedrive]="OneDrive" [dropbox]="Dropbox" [mega]="MEGA")
 readonly WEBDAV_ADDR="127.0.0.1:8080"
+# The live view of the traffic ("cryptbridge traffic") asks every vault's
+# mount over rclone's control connection what it moves. That connection is a
+# socket in a folder of the mount's own, which systemd creates at the start
+# and removes at the stop: only the desktop user (who runs the mount and
+# holds its keys anyway) and root may enter it, so it needs no password.
+readonly RC_RUN_DIR="$ROOT/run/cryptbridge"
+readonly TRAFFIC_REFRESH=2
+# How many finished transfers the live view lists per vault.
+readonly TRAFFIC_DONE_SHOWN=5
 readonly CHECK_FILE=".cryptbridge-vault"
 # A vault's name is the name of its folder; see valid_vault_name.
 readonly VAULT_NAME_MAX=60
@@ -1701,12 +1711,18 @@ Group=$CB_GROUP
 ExecStartPre=-/usr/bin/fusermount3 -uz "$dir"
 # A switched-off vault has no folder, so that players do not show it.
 ExecStartPre=/usr/bin/mkdir -p "$dir"
+# The folder of the control connection (see RC_RUN_DIR); systemd removes it,
+# socket and all, when the mount stops.
+RuntimeDirectory=cryptbridge/$CB_VAULT_ID
+RuntimeDirectoryMode=0700
 # Mount only if the vault is still in its cloud folder and the keys open it:
 # a renamed or emptied folder would otherwise show as an empty vault, and
 # files put in would start a second vault. Fails (and retries) while offline.
 ExecStartPre=$SELF_INSTALLED preflight $CB_VAULT_ID
 # The check file stays in the vault for the key check, but neither the folder
 # nor WebDAV (which serves the folder) shows it: people took it for clutter.
+# --rc: the control connection for the traffic view, on the socket in the
+# folder above, without a password (see RC_RUN_DIR in cryptbridge).
 ExecStart=$RCLONE_BIN mount $VAULT_REMOTE: "$dir" \\
   --exclude /$CHECK_FILE \\
   --config $RCLONE_CONF \\
@@ -1721,6 +1737,9 @@ ExecStart=$RCLONE_BIN mount $VAULT_REMOTE: "$dir" \\
   --dir-cache-time $(dir_cache_time) \\
   --poll-interval $POLL_INTERVAL \\
   --umask 022 \\
+  --rc \\
+  --rc-addr unix://$(rc_socket) \\
+  --rc-no-auth \\
   --log-level INFO
 ExecStop=/usr/bin/fusermount3 -uz "$dir"
 Restart=on-failure
@@ -2139,6 +2158,171 @@ install_self() {
 }
 
 # ==========================================================================
+# Traffic: what goes up to and down from the clouds
+# ==========================================================================
+
+# rc_socket — the control connection of the selected vault's mount.
+rc_socket() { printf '%s/%s/rc.sock' "$RC_RUN_DIR" "$CB_VAULT_ID"; }
+
+# ask_mount METHOD — asks the mount of the selected vault over its control
+# connection; prints rclone's answer (JSON). Fails if the mount has none (it
+# was started by CryptBridge 0.14 or older) or does not answer in time.
+ask_mount() {
+	local socket
+	socket="$(rc_socket)"
+	[[ -S "$socket" ]] || return 1
+	curl -fsS --max-time 3 --unix-socket "$socket" -X POST \
+		-H 'Content-Type: application/json' -d '{}' "http://cryptbridge/$1" 2>/dev/null
+}
+
+# vault_traffic — one line of JSON about the selected vault: its name, cloud
+# and state, and for a running one what rclone says it moves. The state
+# "noview" is a mount without a control connection, "silent" one that does
+# not answer right now, "denied" one whose connection the user running this
+# may not use (only the desktop user and root may).
+vault_traffic() {
+	local state stats='{}' vfs='{}' finished='{}' waiting=0
+	state="$(vault_state)"
+	if [[ "$state" == "running" ]]; then
+		if [[ -e "$RC_RUN_DIR/$CB_VAULT_ID" && ! -x "$RC_RUN_DIR/$CB_VAULT_ID" ]]; then
+			state="denied"
+		elif [[ ! -S "$(rc_socket)" ]]; then
+			state="noview"
+		elif ! stats="$(ask_mount core/stats)" || ! vfs="$(ask_mount vfs/stats)" ||
+			! finished="$(ask_mount core/transferred)"; then
+			state="silent" stats='{}' vfs='{}' finished='{}'
+		fi
+	fi
+	if [[ "$state" != "running" ]]; then
+		waiting="$(pending_uploads "$CB_VAULT_ID" 2>/dev/null || echo 0)"
+	fi
+	jq -cn --arg name "$CB_VAULT_NAME" --arg cloud "$(service_title)" --arg state "$state" \
+		--argjson waiting "${waiting:-0}" --argjson stats "$stats" --argjson vfs "$vfs" \
+		--argjson finished "$finished" '$ARGS.named'
+}
+
+# traffic_data — vault_traffic of every vault, as one JSON list.
+traffic_data() {
+	local id
+	for id in $(vault_ids); do
+		select_vault "$id"
+		vault_traffic
+	done | jq -cs .
+}
+
+# format_traffic summary|full [WIDTH] — turns traffic_data (stdin) into
+# text: "summary" is one line for the status (nothing while nothing moves),
+# "full" the whole live view. A transfer is an upload if it goes to the
+# vault (dstFs "cbvault:"), a download if it comes from it (srcFs
+# "cbvault:"); rclone names the files with their real names.
+format_traffic() {
+	jq -r --arg mode "$1" --argjson width "${2:-80}" --arg remote "$VAULT_REMOTE:" \
+		--argjson shown "$TRAFFIC_DONE_SHOWN" --arg user "${CB_USER:-}" '
+	def one: (. * 10 | round) as $t | "\($t / 10 | floor).\($t % 10)";
+	def size:
+		if . >= 1e12 then "\(. / 1e12 | one) TB"
+		elif . >= 1e9 then "\(. / 1e9 | one) GB"
+		elif . >= 1e6 then "\(. / 1e6 | one) MB"
+		elif . >= 1e3 then "\(. / 1e3 | floor) kB"
+		else "\(. | floor) B" end;
+	def rate: "\(size)/s";
+	def spaces($n): if $n > 0 then [range($n)] | map(" ") | add else "" end;
+	def rpad($n): tostring | if length > $n then .[0:$n - 1] + "…" else . + spaces($n - length) end;
+	def lpad($n): tostring | spaces($n - length) + .;
+	def files($n): if $n == 1 then "1 file" else "\($n) files" end;
+	def up: [(.stats.transferring // [])[] | select(.dstFs == $remote)];
+	def down: [(.stats.transferring // [])[] | select(.srcFs == $remote and .dstFs != $remote)];
+	def speed: map(.speed // 0) | add // 0;
+	def waiting: if .state == "running"
+		then ((.vfs.diskCache.uploadsQueued // 0) + (.vfs.diskCache.uploadsInProgress // 0) - (up | length)) | if . < 0 then 0 else . end
+		else .waiting end;
+	def clock: (.completed_at // "") | sub("\\.[0-9]+"; "") | (try (fromdateiso8601 | strflocaltime("%H:%M")) catch "     ");
+	($width - 50 | if . < 16 then 16 else . end) as $namew
+	| def transfer($arrow):
+		"      \($arrow) \(.name | rpad($namew)) \(.percentage // 0 | lpad(3)) %  \(.bytes // 0 | size | lpad(8)) of \(.size // 0 | size | lpad(8))  \(.speed // 0 | rate | lpad(10))";
+	def direction($arrow; $word; $list; $more):
+		if ($list | length) > 0 or $more > 0 then
+			"  \($arrow) \($word | rpad(13)) \($list | speed | rate | lpad(10))   \($list | length | files(.))"
+			+ (if $more > 0 then ", \($more) more waiting" else "" end),
+			($list[] | transfer($arrow))
+		else empty end;
+	def vault:
+		"\(.name) (\(.cloud))",
+		(if .state == "off" then "  switched off"
+		 elif .state == "failed" then "  not running"
+		 elif .state == "noview" then "  running, but without the traffic view yet: run the setup once to get it (sudo cryptbridge setup)"
+		 elif .state == "silent" then "  running, but it did not answer just now (busy?): the next update tries again"
+		 elif .state == "denied" then "  only \(if $user == "" then "the desktop user" else $user end) and root may see this: sudo cryptbridge traffic"
+		 else empty end),
+		(if .state != "running" then
+			(if .waiting > 0 then "  ↑ \(files(.waiting)) waiting for the upload" else empty end)
+		 else
+			(up as $up | down as $down | waiting as $more
+			| if ($up | length) == 0 and ($down | length) == 0 and $more == 0 then "  nothing goes up or down right now"
+			  else direction("↑"; "Uploading"; $up; $more), direction("↓"; "Downloading"; $down; 0) end),
+			(if (.vfs.diskCache.outOfSpace // false) then "  ! the cache is full: uploads wait until there is room" else empty end),
+			(if (.vfs.diskCache.erroredFiles // 0) > 0 then "  ! \(files(.vfs.diskCache.erroredFiles)) could not be saved in the cache" else empty end),
+			([(.finished.transferred // [])[] | select(.what != "checking")] | reverse | .[0:$shown]) as $done
+			| (if ($done | length) > 0 then
+				"  Done lately (newest first):",
+				($done[] | (if .error != "" then "✗" elif .dstFs == $remote then "↑" else "↓" end) as $a
+					| "      \($a) \(clock)  \(.name | rpad($namew + 13)) \(.size // .bytes // 0 | size | lpad(8))"
+					  + (if .error != "" then "  failed: \(.error)" else "" end))
+			  else empty end),
+			"  Since the vault started: \(.stats.bytes // 0 | size) moved in \(.stats.transfers // 0 | files(.))"
+			+ (if (.stats.errors // 0) > 0 then ", \(.stats.errors) errors (see the log)" else "" end)
+		 end),
+		"";
+	(map(select(.state == "running") | up | speed) | add // 0) as $upspeed
+	| (map(select(.state == "running") | down | speed) | add // 0) as $downspeed
+	| (map(select(.state == "running") | up | length) | add // 0) as $uploads
+	| (map(select(.state == "running") | down | length) | add // 0) as $downloads
+	| (map(waiting) | add // 0) as $waiting
+	| if $mode == "summary" then
+		if $uploads + $downloads + $waiting == 0 then empty
+		else "Traffic now: ↑ \($upspeed | rate)"
+			+ (if $uploads > 0 then ", \(files($uploads)) on the way" else "" end)
+			+ (if $waiting > 0 then ", \($waiting) waiting" else "" end)
+			+ "   ↓ \($downspeed | rate)"
+			+ (if $downloads > 0 then ", \(files($downloads)) on the way" else "" end)
+			+ "   (details: menu 5)"
+		end
+	  else
+		"In total now:  ↑ up \($upspeed | rate)   ↓ down \($downspeed | rate)",
+		"",
+		(.[] | vault)
+	  end'
+}
+
+# show_traffic [--once] — what goes up to and down from the clouds, live: the
+# speed, the files on their way with their progress, the files waiting for
+# the upload and the latest finished ones. Refreshed until a key is pressed;
+# printed once with --once or when the output is no terminal.
+show_traffic() {
+	load_settings
+	if [[ -z "$(vault_ids)" ]]; then
+		show_vaults
+		return 0
+	fi
+	local width=80 text _
+	if [[ "${1:-}" == "--once" || ! -t 1 ]]; then
+		traffic_data | format_traffic full "$width" || warn "Could not read the traffic of the vaults."
+		return 0
+	fi
+	while true; do
+		width="$(tput cols 2>/dev/null || echo 80)"
+		# Gathered first, then the screen is cleared: no flicker while rclone answers.
+		text="$(traffic_data | format_traffic full "$width")" || text="Could not read the traffic of the vaults."
+		printf '\e[H\e[2J%sCryptBridge: traffic with the clouds%s   %s\n\n%s\n\n' \
+			"$BOLD" "$RESET" "$(date +%H:%M:%S)" "$text"
+		info "Updates every $TRAFFIC_REFRESH seconds. Press any key to go back."
+		if read -r -s -n 1 -t "$TRAFFIC_REFRESH" _ <"$TTY"; then
+			return 0
+		fi
+	done
+}
+
+# ==========================================================================
 # Summary, status, menu, uninstall
 # ==========================================================================
 
@@ -2172,6 +2356,11 @@ show_status() {
 		if [[ "$state" == "active" ]]; then ok "$unit: running"; else warn "$unit: $state"; fi
 	done
 	info "Folder of the vaults: ${CB_MOUNT_DIR:-?}"
+	# What moves right now, in one line; nothing while all is quiet, and
+	# never an error: the status must show even if rclone does not answer.
+	local traffic
+	traffic="$(traffic_data 2>/dev/null | format_traffic summary 2>/dev/null || true)"
+	[[ -z "$traffic" ]] || info "$traffic"
 }
 
 # show_vaults — one line per vault: its name, cloud, state and check code.
@@ -2274,9 +2463,10 @@ menu() {
 		info "2) $streaming_item"
 		info "3) Vaults: add, switch on/off, delete"
 		info "4) Restart CryptBridge"
-		info "5) Recent log of the vaults"
-		info "6) Run the setup again (change settings)"
-		info "7) Uninstall"
+		info "5) Traffic: what goes up to and down from the clouds, live"
+		info "6) Recent log of the vaults"
+		info "7) Run the setup again (change settings)"
+		info "8) Uninstall"
 		info "0) Close"
 		ask choice "Choice" "0"
 		case "$choice" in
@@ -2289,9 +2479,14 @@ menu() {
 			continue
 			;;
 		4) sudo "$SELF_INSTALLED" restart ;;
-		5) journalctl -u "${VAULT_UNIT_PREFIX}*" -u rclone-webdav -n 40 --no-pager || sudo journalctl -u "${VAULT_UNIT_PREFIX}*" -u rclone-webdav -n 40 --no-pager ;;
-		6) sudo "$SELF_INSTALLED" setup ;;
-		7) sudo "$SELF_INSTALLED" uninstall ;;
+		5)
+			# Live until a key is pressed, so no "Press Enter" after it.
+			show_traffic
+			continue
+			;;
+		6) journalctl -u "${VAULT_UNIT_PREFIX}*" -u rclone-webdav -n 40 --no-pager || sudo journalctl -u "${VAULT_UNIT_PREFIX}*" -u rclone-webdav -n 40 --no-pager ;;
+		7) sudo "$SELF_INSTALLED" setup ;;
+		8) sudo "$SELF_INSTALLED" uninstall ;;
 		0 | "") return ;;
 		esac
 		press_enter
@@ -2489,6 +2684,7 @@ main() {
 	setup) setup ;;
 	menu) menu ;;
 	status) show_status ;;
+	traffic) show_traffic "${2:-}" ;;
 	streaming)
 		case "${2:-}" in
 		"") show_streaming_settings ;;
@@ -2513,7 +2709,7 @@ main() {
 	uninstall) uninstall ;;
 	preflight) preflight "${2:-}" ;;
 	version) echo "$CRYPTBRIDGE_VERSION" ;;
-	*) die "Unknown command '$1'. Use: setup, menu, status, vault [add|on|off|delete], streaming [on|off], restart, uninstall, version" ;;
+	*) die "Unknown command '$1'. Use: setup, menu, status, traffic, vault [add|on|off|delete], streaming [on|off], restart, uninstall, version" ;;
 	esac
 }
 
