@@ -97,6 +97,9 @@ jobs:
           bash -n linux/tests/functions_test.sh
           shellcheck --severity=error linux/setup.sh .github/guard/guard.sh linux/tests/functions_test.sh
 
+      - name: ffmpeg for the tests of the player service
+        run: sudo apt-get update -q && sudo apt-get install -y -q ffmpeg
+
       - name: Tests of the Linux setup
         run: bash linux/tests/functions_test.sh
 

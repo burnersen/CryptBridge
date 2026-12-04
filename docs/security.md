@@ -62,6 +62,10 @@ How CryptBridge protects your files, what it cannot do for you, and what only yo
   pauses, whatever the firewall is set to.
 - **The streaming server cannot delete anything.** Its access is read-only, and repeated wrong passwords
   are blocked by fail2ban. See [Linux server](linux-server.md#what-the-setup-does).
+- **The web player holds no password.** A paired web player signs passes that expire (6 hours to watch,
+  15 minutes to change files). Only paired web pages may ask the server from a browser, forged passes
+  count for fail2ban, and deleting only moves files to a trash in the vault. See
+  [Linux server](linux-server.md#web-player-in-the-browser).
 
 ## The file `.cryptbridge-vault`
 

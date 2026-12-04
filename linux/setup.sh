@@ -11,6 +11,7 @@
 #
 #   cloud <-> rclone mount, one per vault (rclone-mount-N.service) -> ~/CryptBridge/NAME (read/write in the desktop)
 #   ~/CryptBridge -> rclone serve webdav (rclone-webdav.service, read-only) <- Caddy (HTTPS) <- video player
+#   ~/CryptBridge -> player.py (cryptbridge-player.service, signed requests) <- Caddy (HTTPS, /.player/) <- web player
 #
 # Run it again at any time to repair or change the setup. After the first run
 # it is also installed as the command "cryptbridge" (status, vaults, ...).
@@ -20,13 +21,14 @@
 #   cryptbridge traffic           live: what goes up to and down from the clouds
 #   cryptbridge tray              the same as a tray icon in the desktop (starts with it)
 #   sudo cryptbridge vault add    add a vault (transfer block from the Windows program)
+#   sudo cryptbridge player add   pair a web player (vault-player: the vaults in a browser)
 #   sudo cryptbridge uninstall    remove CryptBridge (keeps your files in the cloud)
 
 set -Eeuo pipefail
 # Tool output is parsed below; it must not depend on the system language.
 export LC_ALL=C
 
-readonly CRYPTBRIDGE_VERSION="0.16.0"
+readonly CRYPTBRIDGE_VERSION="0.17.0"
 # The one rclone CryptBridge uses: everything is tested with exactly this
 # version, and the Windows program pins the same one. The checksums are those
 # of rclone's official ZIP files, from rclone's PGP-signed SHA256SUMS list.
@@ -102,6 +104,26 @@ readonly TRAFFIC_DONE_SHOWN=5
 readonly TRAY_FILE="$ROOT/usr/local/lib/cryptbridge/tray.py"
 readonly TRAY_AUTOSTART_NAME="cryptbridge-tray.desktop"
 readonly TRAY_PACKAGES="python3-gi gir1.2-gtk-3.0 python3-gi-cairo"
+# The web player service (see "Web player" below): the vaults for web
+# players in a browser, at https://ADDRESS/.player/ (a dot, so that no
+# vault folder can ever have the same name).
+readonly PLAYER_FILE="$ROOT/usr/local/lib/cryptbridge/player.py"
+readonly PLAYER_UNIT="$UNIT_DIR/cryptbridge-player.service"
+readonly PLAYER_CONF="$CONF_DIR/player.json"
+readonly PLAYER_WORK_DIR="$CACHE_DIR/player-work"
+readonly PLAYER_ADDR="127.0.0.1:8091"
+readonly PLAYER_PATH="/.player"
+readonly PLAYER_PACKAGES="python3 ffmpeg"
+readonly PLAYER_CODE_PREFIX="cbplayer1."
+readonly PLAYER_TRASH_DAYS=30 # the same as TRASH_DAYS in player.py
+# The web player itself on this server ("sudo cryptbridge player web"):
+# vault-player from its latest release, run by PHP-FPM, at
+# https://ADDRESS/.web/. A browser opening https://ADDRESS/ lands there.
+readonly WEB_DIR="$ROOT/var/www/vault-player"
+readonly WEB_PATH="/.web"
+readonly WEB_PACKAGES="php-fpm php-sqlite3 unzip"
+readonly WEB_PHP_SOCKET="/run/php/php-fpm.sock"
+readonly WEB_RELEASE="${CB_VAULT_PLAYER_RELEASE:-https://github.com/burnersen/vault-player/releases/latest/download}"
 readonly CHECK_FILE=".cryptbridge-vault"
 # A vault's name is the name of its folder; see valid_vault_name.
 readonly VAULT_NAME_MAX=60
@@ -254,6 +276,10 @@ check_system() {
 # Streaming (Caddy on ports 80 and 443) is on unless it was switched off in
 # the menu; settings files up to CryptBridge 0.8.2 do not mention it.
 CB_STREAMING="on"
+# Web players are off until the first one is paired (sudo cryptbridge player add).
+CB_PLAYER="off"
+# The web player on this server itself (sudo cryptbridge player web).
+CB_WEB="off"
 
 load_settings() {
 	# Non-secret settings of an earlier run (user, address, sizes ...).
@@ -272,7 +298,7 @@ save_settings() {
 	{
 		echo "$MARKER — settings of the last setup run and of the menu (no secrets here)"
 		local name
-		for name in CB_USER CB_MOUNT_DIR CB_ADDRESS CB_WEBDAV_USER CB_CACHE_MAX CB_CACHE_MIN_FREE CB_STREAMING; do
+		for name in CB_USER CB_MOUNT_DIR CB_ADDRESS CB_WEBDAV_USER CB_CACHE_MAX CB_CACHE_MIN_FREE CB_STREAMING CB_PLAYER CB_WEB; do
 			printf '%s=%q\n' "$name" "${!name}"
 		done
 	} >"$SETTINGS_FILE"
@@ -344,6 +370,10 @@ install_packages() {
 	# a server without one gets no graphics libraries for it.
 	if has_desktop; then
 		packages+=" $TRAY_PACKAGES"
+	fi
+	# python3 and ffmpeg for the web players, only once one is paired.
+	if [[ "$CB_PLAYER" == "on" ]]; then
+		packages+=" $PLAYER_PACKAGES"
 	fi
 	for package in $packages; do
 		# Read into a variable: "| grep -q" can fail falsely under pipefail.
@@ -1679,6 +1709,12 @@ write_units() {
 	step "Services"
 	install -d -m 0755 -o "$CB_USER" -g "$CB_GROUP" "$CB_MOUNT_DIR"
 	write_webdav_unit
+	if [[ "$CB_PLAYER" == "on" ]]; then
+		write_player_files
+	elif [[ -f "$PLAYER_UNIT" ]]; then
+		systemctl disable --now cryptbridge-player.service >>"$LOG_FILE" 2>&1 || true
+		rm -f "$PLAYER_UNIT"
+	fi
 	local id
 	for id in $(vault_ids); do
 		select_vault "$id"
@@ -1812,19 +1848,63 @@ write_caddyfile() {
 		cp -a "$CADDYFILE" "$CADDYFILE.before-cryptbridge"
 		info "The previous Caddyfile was saved as $CADDYFILE.before-cryptbridge"
 	fi
+	local player=""
+	if [[ "$CB_PLAYER" == "on" ]]; then
+		# handle_path takes the prefix off; the more specific handle wins,
+		# everything else stays WebDAV.
+		player="	# Web players (vault-player): only signed requests, see player.py.
+	handle_path $PLAYER_PATH/* {
+		reverse_proxy $PLAYER_ADDR {
+			flush_interval -1
+		}
+	}
+"
+	fi
+	local web=""
+	if [[ "$CB_PLAYER" == "on" && "$CB_WEB" == "on" ]]; then
+		# Only index.php runs; app/ and data/ are never served (Caddy reads
+		# no .htaccess). A browser at the address itself lands on the player,
+		# WebDAV clients (no "text/html") are not redirected.
+		web="	# The web player on this server (vault-player), see: cryptbridge player web
+	@browser {
+		path /
+		method GET
+		header Accept *text/html*
+	}
+	redir @browser $WEB_PATH/ 302
+	redir $WEB_PATH $WEB_PATH/ 308
+	handle_path $WEB_PATH/* {
+		root * $WEB_DIR
+		@other not path / /index.php
+		respond @other 404
+		php_fastcgi unix/$WEB_PHP_SOCKET
+	}
+"
+	fi
 	cat >"$CADDYFILE" <<EOF
 $MARKER — rewritten by the CryptBridge setup.
 $CB_ADDRESS {
-	reverse_proxy $WEBDAV_ADDR {
-		# Send video data on immediately instead of buffering it.
-		flush_interval -1
+${player}${web}	handle {
+		reverse_proxy $WEBDAV_ADDR {
+			# Send video data on immediately instead of buffering it.
+			flush_interval -1
+		}
 	}
 	# Access log into the systemd journal, where fail2ban reads it. A file
 	# under /var/log does not work: Ubuntu's /var/log is root:syslog 0750,
 	# so the caddy user cannot even reach it (measured on Ubuntu 26.04).
+	# The tokens of web players ("?t=") are blanked out: the log must not
+	# hand out access, even for the minutes a token lasts.
 	log {
 		output stderr
-		format json
+		format filter {
+			wrap json
+			fields {
+				request>uri query {
+					replace t REDACTED
+				}
+			}
+		}
 	}
 }
 EOF
@@ -1847,6 +1927,14 @@ start_services() {
 	systemctl enable rclone-webdav.service >>"$LOG_FILE" 2>&1
 	systemctl restart rclone-webdav.service >>"$LOG_FILE" 2>&1 || die "WebDAV did not start. See: journalctl -u rclone-webdav"
 	wait_for "WebDAV answering" 30 webdav_answers
+	if [[ "$CB_PLAYER" == "on" ]]; then
+		systemctl enable cryptbridge-player.service >>"$LOG_FILE" 2>&1
+		if systemctl restart cryptbridge-player.service >>"$LOG_FILE" 2>&1; then
+			wait_for "Player service answering" 30 player_answers
+		else
+			warn "The player service for web players did not start. See: journalctl -u cryptbridge-player"
+		fi
+	fi
 	if [[ "$CB_STREAMING" == "off" ]]; then
 		# Ready for "streaming on" with the new settings, but not started:
 		# the ports may belong to another web server now.
@@ -1999,6 +2087,1487 @@ check_https() {
 }
 
 # ==========================================================================
+# Web player: the vaults in a browser
+# ==========================================================================
+#
+# A web player (vault-player, on web space or on this server) shows the
+# vaults in a browser: playing, and for its admins a file manager, cutting
+# and MKV to MP4. The player service (player.py, below) serves the folder of
+# the vaults to it, behind Caddy at https://ADDRESS/.player/. It knows no
+# accounts: every paired web player has a key of its own and signs
+# short-lived tokens with it. The key reaches the web player in a pairing
+# code, which "sudo cryptbridge player add" shows.
+
+# player_ids — the IDs of the paired web players, one per line.
+player_ids() {
+	[[ -s "$PLAYER_CONF" ]] || return 0
+	jq -r '.clients[].id' "$PLAYER_CONF" 2>/dev/null || true
+}
+
+# player_field ID FIELD — one setting of a paired web player.
+player_field() {
+	jq -r --arg id "$1" --arg f "$2" '.clients[] | select(.id == $id) | .[$f] // ""' "$PLAYER_CONF"
+}
+
+# find_player TEXT — the ID of the web player whose ID, address or name is
+# TEXT (as "cryptbridge player" lists them); fails if there is none.
+find_player() {
+	local id
+	id="$(jq -r --arg t "$1" '.clients[] | select(.id == $t or .origin == $t or .name == $t) | .id' "$PLAYER_CONF" 2>/dev/null | head -n1)"
+	[[ -n "$id" ]] || return 1
+	printf '%s' "$id"
+}
+
+# write_player_conf JQ_FILTER [ARGS...] — changes the list of web players
+# with jq. Only root writes it; the player service (the desktop user) reads.
+write_player_conf() {
+	local filter="$1" tmp
+	shift
+	[[ -s "$PLAYER_CONF" ]] || printf '{"clients":[]}\n' >"$PLAYER_CONF"
+	tmp="$(mktemp "$CONF_DIR/.player.XXXXXX")"
+	if ! jq "$@" "$filter" "$PLAYER_CONF" >"$tmp"; then
+		rm -f "$tmp"
+		die "Could not change the list of web players ($PLAYER_CONF)."
+	fi
+	chown "root:$CB_GROUP" "$tmp"
+	chmod 0640 "$tmp"
+	mv "$tmp" "$PLAYER_CONF"
+}
+
+# normalise_origin TEXT — the web address of a web player as the browser
+# names it (its "origin"): https://host[:port], lower case, nothing after
+# it. Fails for anything else.
+normalise_origin() {
+	local text="${1,,}"
+	text="${text%%[[:space:]]}"
+	text="${text##[[:space:]]}"
+	[[ "$text" == *://* ]] || text="https://$text"
+	text="${text%%/}"
+	# Only the address: a path the user copied along is dropped.
+	[[ "$text" =~ ^(https://[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:[0-9]{1,5})?)(/.*)?$ ]] || return 1
+	printf '%s' "${BASH_REMATCH[1]}"
+}
+
+# pairing_code ID — the code that tells a web player where this server is
+# and the key it signs with. Secret like a password.
+pairing_code() {
+	local json
+	json="$(jq -c --arg id "$1" --arg server "https://$CB_ADDRESS$PLAYER_PATH" --arg host "$CB_ADDRESS" \
+		'.clients[] | select(.id == $id) | {v: 1, server: $server, name: $host, id: .id, key: .key, admin: .admin}' "$PLAYER_CONF")"
+	[[ -n "$json" ]] || return 1
+	printf '%s%s' "$PLAYER_CODE_PREFIX" "$(printf '%s' "$json" | base64 -w0 | tr '+/' '-_' | tr -d '=')"
+}
+
+# new_player_key — 32 random bytes, base64url without padding.
+new_player_key() {
+	openssl rand 32 | base64 -w0 | tr '+/' '-_' | tr -d '='
+}
+
+player_add() {
+	require_root player add
+	[[ -r "$SETTINGS_FILE" ]] || die "CryptBridge is not set up yet. Run:  sudo cryptbridge setup"
+	load_settings
+	load_user
+	[[ -n "${CB_ADDRESS:-}" ]] || die "This server has no address yet. Run:  sudo cryptbridge setup"
+	step "Pair a web player"
+	info "The web player (vault-player) shows your vaults in the browser. It runs on web space of yours,"
+	info "for example https://player.example.org, and gets a key of its own from this server."
+	local address origin id admin=false
+	while true; do
+		ask address "Web address of the web player" ""
+		origin="$(normalise_origin "$address")" && break
+		warn "Please type the address as in the browser, for example https://player.example.org"
+	done
+	if [[ -s "$PLAYER_CONF" ]] && id="$(find_player "$origin")"; then
+		warn "$origin is paired already."
+		confirm "Give it a new key (the old pairing code stops working)?" y || exit 0
+		write_player_conf '(.clients[] | select(.id == $id) | .key) = $key' --arg id "$id" --arg key "$(new_player_key)"
+	else
+		info "Admins of the web player can change files: rename, move, cut, convert, upload and delete"
+		info "(into a trash in the vault, emptied after $PLAYER_TRASH_DAYS days). Plain users only watch."
+		confirm "May the admins of $origin change files?" y && admin=true
+		id="$(openssl rand -hex 4)"
+		write_player_conf '.clients += [{id: $id, name: $origin, origin: $origin, key: $key, admin: ($admin == "true"), added: $added}]' \
+			--arg id "$id" --arg origin "$origin" --arg key "$(new_player_key)" --arg admin "$admin" --arg added "$(date +%F)"
+	fi
+	CB_PLAYER="on"
+	save_settings
+	install_player
+	show_pairing_code "$id"
+}
+
+# show_pairing_code ID — the pairing code and what to do with it.
+show_pairing_code() {
+	local code
+	code="$(pairing_code "$1")" || die "No web player with the ID $1."
+	printf '\n%sPairing code for %s%s\n\n' "$BOLD" "$(player_field "$1" origin)" "$RESET"
+	printf '%s\n\n' "$code"
+	info "Open the web player, sign in as its administrator, go to Servers -> Add a server"
+	info "and paste this code (one line). Treat it like a password: whoever has it can sign"
+	info "access to your vaults. A new code:  sudo cryptbridge player add  (same address)"
+}
+
+player_remove() {
+	require_root player remove
+	load_settings
+	load_user
+	local id
+	[[ -n "${1:-}" ]] || die "Which web player? Use:  sudo cryptbridge player remove ADDRESS  (see: sudo cryptbridge player)"
+	id="$(find_player "$1")" || die "No web player '$1'. See:  sudo cryptbridge player"
+	write_player_conf 'del(.clients[] | select(.id == $id))' --arg id "$id"
+	ok "Web player $1 removed: its pairing code no longer works."
+	if [[ -z "$(player_ids)" ]]; then
+		CB_PLAYER="off"
+		save_settings
+		install_player
+	fi
+}
+
+# player_admin ID|ADDRESS on|off — may the admins of a web player change files?
+player_admin() {
+	require_root player admin
+	load_settings
+	load_user
+	local id
+	[[ "${2:-}" == "on" || "${2:-}" == "off" ]] || die "Use:  sudo cryptbridge player admin ADDRESS on|off"
+	id="$(find_player "${1:-}")" || die "No web player '${1:-}'. See:  sudo cryptbridge player"
+	write_player_conf '(.clients[] | select(.id == $id) | .admin) = ($on == "on")' --arg id "$id" --arg on "$2"
+	if [[ "$2" == "on" ]]; then
+		ok "The admins of $1 may change files now."
+	else
+		ok "$1 may only read now: nobody there can change, cut or delete files."
+	fi
+}
+
+list_players() {
+	load_settings
+	printf '\n%sWeb players%s (vault-player in the browser)\n' "$BOLD" "$RESET"
+	if [[ ! -r "$PLAYER_CONF" ]] && [[ -e "$PLAYER_CONF" ]]; then
+		info "Only root may see them:  sudo cryptbridge player"
+		return 0
+	fi
+	local id ids
+	ids="$(player_ids)"
+	if [[ -z "$ids" ]]; then
+		info "None paired yet. Pair one with:  sudo cryptbridge player add"
+		return 0
+	fi
+	for id in $ids; do
+		if [[ "$(player_field "$id" admin)" == "true" ]]; then
+			info "$(player_field "$id" origin): watch, admins change files (since $(player_field "$id" added))"
+		else
+			info "$(player_field "$id" origin): watch only (since $(player_field "$id" added))"
+		fi
+	done
+	if [[ "${CB_PLAYER:-off}" == "on" ]]; then
+		local state
+		state="$(systemctl is-active cryptbridge-player 2>/dev/null || true)"
+		if [[ "$state" == "active" ]]; then ok "cryptbridge-player: running"; else warn "cryptbridge-player: $state. See: journalctl -u cryptbridge-player"; fi
+	else
+		info "Switched off. On again:  sudo cryptbridge player on"
+	fi
+	command -v ffmpeg >/dev/null || info "Without ffmpeg: no cutting and no MKV to MP4 (it comes with: sudo cryptbridge player on)"
+	if [[ "${CB_WEB:-off}" == "on" ]]; then
+		info "On this server: https://${CB_ADDRESS:-?}$WEB_PATH/ (update:  sudo cryptbridge player web)"
+	else
+		info "None on web space of yours? One on this server:  sudo cryptbridge player web"
+	fi
+}
+
+# switch_player on|off — the web players in general; the pairings stay.
+switch_player() {
+	require_root player "$1"
+	[[ -r "$SETTINGS_FILE" ]] || die "CryptBridge is not set up yet. Run:  sudo cryptbridge setup"
+	load_settings
+	load_user
+	if [[ "$1" == "on" && -z "$(player_ids)" ]]; then
+		die "No web player is paired yet. Pair one with:  sudo cryptbridge player add"
+	fi
+	CB_PLAYER="$1"
+	save_settings
+	install_player
+}
+
+# install_player — brings the player service, Caddy and fail2ban in line
+# with CB_PLAYER: on, everything is installed and running; off, the service
+# is stopped and Caddy no longer passes anything to it.
+install_player() {
+	if [[ "$CB_PLAYER" == "on" ]]; then
+		local package status
+		export DEBIAN_FRONTEND=noninteractive
+		for package in $PLAYER_PACKAGES; do
+			status="$(dpkg-query -W -f='${Status}' "$package" 2>/dev/null || true)"
+			if [[ "$status" != "install ok installed" ]]; then
+				[[ -n "${APT_UPDATED:-}" ]] || {
+					apt_update
+					APT_UPDATED=1
+				}
+				run_logged "Installing $package" apt-get install -y "$package" || warn "$package could not be installed; the web player works without it, but cannot cut or convert."
+			fi
+		done
+		write_player_files
+		systemctl enable cryptbridge-player.service >>"$LOG_FILE" 2>&1
+		systemctl restart cryptbridge-player.service >>"$LOG_FILE" 2>&1 || die "The player service did not start. See: journalctl -u cryptbridge-player"
+		wait_for "Player service answering" 30 player_answers
+	else
+		systemctl disable --now cryptbridge-player.service >>"$LOG_FILE" 2>&1 || true
+	fi
+	if grep -qs "^$MARKER" "$CADDYFILE"; then
+		write_caddyfile
+		if [[ "$CB_STREAMING" != "off" ]]; then
+			systemctl reload-or-restart caddy >>"$LOG_FILE" 2>&1 || warn "Caddy did not take the change. See: journalctl -u caddy"
+		fi
+	fi
+	if [[ -f "$F2B_FILTER" ]]; then
+		write_fail2ban_filter
+		systemctl reload-or-restart fail2ban >>"$LOG_FILE" 2>&1 || true
+	fi
+	if [[ "$CB_PLAYER" == "on" ]]; then
+		ok "Web player service ready at https://${CB_ADDRESS:-?}$PLAYER_PATH/"
+		[[ "$CB_STREAMING" != "off" ]] || warn "Streaming is switched off, so web players cannot reach this server. On:  sudo cryptbridge streaming on"
+	else
+		ok "Web players switched off (their pairings stay)"
+	fi
+}
+
+# write_player_files — the program, its service and its work folder.
+write_player_files() {
+	install -d -m 0755 "$(dirname "$PLAYER_FILE")"
+	write_player_program >"$PLAYER_FILE"
+	chmod 0644 "$PLAYER_FILE"
+	install -d -m 0700 -o "$CB_USER" -g "$CB_GROUP" "$PLAYER_WORK_DIR"
+	[[ -s "$PLAYER_CONF" ]] || write_player_conf '.'
+	chown "root:$CB_GROUP" "$PLAYER_CONF"
+	chmod 0640 "$PLAYER_CONF"
+	cat >"$PLAYER_UNIT" <<EOF
+$MARKER
+[Unit]
+Description=CryptBridge: the vaults for web players (vault-player)
+Documentation=https://github.com/burnersen/CryptBridge
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=$CB_USER
+Group=$CB_GROUP
+# Serves the mounted folders like WebDAV does, only to signed requests of a
+# paired web player. Listens on this server only; Caddy passes
+# https://$CB_ADDRESS$PLAYER_PATH/ to it.
+ExecStart=/usr/bin/python3 $PLAYER_FILE serve \\
+  --root "$CB_MOUNT_DIR" \\
+  --addr $PLAYER_ADDR \\
+  --config $PLAYER_CONF \\
+  --work $PLAYER_WORK_DIR
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictSUIDSGID=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+	chmod 0644 "$PLAYER_UNIT"
+	systemctl daemon-reload
+}
+
+player_answers() {
+	local code
+	code="$(curl -s -o /dev/null -w '%{http_code}' "http://$PLAYER_ADDR/v1/ping")" || return 1
+	[[ "$code" == "401" ]]
+}
+
+# player_menu — the web players in the menu of "cryptbridge".
+player_menu() {
+	local choice
+	list_players
+	printf '\n'
+	info "1) Pair a web player on web space of yours (shows its pairing code)"
+	info "w) Web player on this server: install or update (nothing to copy)"
+	info "2) Show the pairing code of a web player again"
+	info "3) Remove a web player"
+	if [[ "${CB_PLAYER:-off}" == "on" ]]; then
+		info "4) Switch the web players off (the pairings stay)"
+	else
+		info "4) Switch the web players on"
+	fi
+	info "0) Back"
+	ask choice "Choice" "0"
+	local address
+	case "$choice" in
+	1) sudo "$SELF_INSTALLED" player add || true ;;
+	w | W) sudo "$SELF_INSTALLED" player web || true ;;
+	2)
+		ask address "Web address of the web player" ""
+		sudo "$SELF_INSTALLED" player code "$address" || true
+		;;
+	3)
+		ask address "Web address of the web player to remove" ""
+		sudo "$SELF_INSTALLED" player remove "$address" || true
+		;;
+	4)
+		if [[ "${CB_PLAYER:-off}" == "on" ]]; then
+			sudo "$SELF_INSTALLED" player off || true
+		else
+			sudo "$SELF_INSTALLED" player on || true
+		fi
+		;;
+	esac
+}
+
+player_command() {
+	case "${1:-}" in
+	"" | list) list_players ;;
+	add) player_add ;;
+	code)
+		require_root player code
+		load_settings
+		local id
+		id="$(find_player "${2:-}")" || die "No web player '${2:-}'. See:  sudo cryptbridge player"
+		show_pairing_code "$id"
+		;;
+	remove) player_remove "${2:-}" ;;
+	admin) player_admin "${2:-}" "${3:-}" ;;
+	on | off) switch_player "$1" ;;
+	web)
+		case "${2:-}" in
+		"" | update) player_web ;;
+		off) player_web_off ;;
+		*) die "Use:  sudo cryptbridge player web  (install or update), or:  sudo cryptbridge player web off" ;;
+		esac
+		;;
+	*) die "Unknown choice '$1'. Use: cryptbridge player (lists them), or: sudo cryptbridge player add | code ADDRESS | remove ADDRESS | admin ADDRESS on|off | on | off | web [off]" ;;
+	esac
+}
+
+# player_web — the web player on this server itself: vault-player from its
+# latest release (checked against the release's checksums), PHP-FPM for it,
+# Caddy at https://ADDRESS/.web/, and paired with this server without any
+# code to copy. Run again, it updates vault-player; its accounts and
+# settings (data/) stay.
+player_web() {
+	require_root player web
+	[[ -r "$SETTINGS_FILE" ]] || die "CryptBridge is not set up yet. Run:  sudo cryptbridge setup"
+	load_settings
+	load_user
+	[[ -n "${CB_ADDRESS:-}" ]] || die "This server has no address yet. Run:  sudo cryptbridge setup"
+	step "Web player on this server (vault-player)"
+	local package status
+	export DEBIAN_FRONTEND=noninteractive
+	for package in $WEB_PACKAGES; do
+		status="$(dpkg-query -W -f='${Status}' "$package" 2>/dev/null || true)"
+		if [[ "$status" != "install ok installed" ]]; then
+			[[ -n "${APT_UPDATED:-}" ]] || {
+				apt_update
+				APT_UPDATED=1
+			}
+			run_logged "Installing $package" apt-get install -y "$package" || die "$package could not be installed. Details: $LOG_FILE"
+		fi
+	done
+	install_web_files
+	# Caddy talks to PHP-FPM through its socket, which belongs to the group www-data.
+	id -nG caddy 2>/dev/null | grep -qw www-data || usermod -aG www-data caddy
+	systemctl enable --now "$(web_php_unit)" >>"$LOG_FILE" 2>&1 || warn "PHP-FPM did not start. See: journalctl -u $(web_php_unit)"
+
+	# Paired like any web player, with this server's own address as its origin.
+	local origin="https://$CB_ADDRESS" id
+	if [[ -s "$PLAYER_CONF" ]] && id="$(find_player "$origin")"; then
+		info "Already paired with this server: it keeps its key."
+	else
+		id="$(openssl rand -hex 4)"
+		write_player_conf '.clients += [{id: $id, name: $origin, origin: $origin, key: $key, admin: true, added: $added}]' \
+			--arg id "$id" --arg origin "$origin" --arg key "$(new_player_key)" --arg added "$(date +%F)"
+	fi
+	install -m 0600 -o www-data -g www-data /dev/null "$WEB_DIR/data/pair-server.txt"
+	pairing_code "$id" >"$WEB_DIR/data/pair-server.txt"
+	CB_PLAYER="on"
+	CB_WEB="on"
+	save_settings
+	install_player
+	# A new group for Caddy needs a restart, not a reload.
+	[[ "$CB_STREAMING" == "off" ]] || systemctl restart caddy >>"$LOG_FILE" 2>&1 || warn "Caddy did not restart. See: journalctl -u caddy"
+	ok "Web player ready: https://$CB_ADDRESS$WEB_PATH/"
+	info "Open https://$CB_ADDRESS in a browser. The first account you create there is the administrator:"
+	info "create it right away. It finds this server by itself. More accounts: in its menu, Accounts."
+}
+
+# web_php_unit — the PHP-FPM service of the installed PHP version.
+web_php_unit() {
+	local unit
+	unit="$(systemctl list-unit-files 'php*-fpm.service' --no-legend 2>/dev/null | awk '{print $1}' | sort -V | tail -n1)"
+	printf '%s' "${unit:-php-fpm.service}"
+}
+
+# install_web_files — vault-player's latest release into WEB_DIR. Program
+# files are replaced, data/ (accounts, settings, the key) is kept. Nothing
+# changes unless the download matches its checksum.
+install_web_files() {
+	local tmp sums want actual
+	tmp="$(mktemp -d)"
+	info "Downloading vault-player …"
+	if ! curl -fsSL --connect-timeout 30 --max-time 300 "$WEB_RELEASE/SHA256SUMS.txt" -o "$tmp/SHA256SUMS.txt" ||
+		! curl -fsSL --connect-timeout 30 --max-time 300 "$WEB_RELEASE/vault-player.zip" -o "$tmp/vault-player.zip"; then
+		rm -rf "$tmp"
+		die "vault-player could not be downloaded from $WEB_RELEASE. Nothing was changed."
+	fi
+	sums="$(<"$tmp/SHA256SUMS.txt")"
+	want="$(awk '$2 == "vault-player.zip" {print $1}' <<<"$sums")"
+	actual="$(sha256sum "$tmp/vault-player.zip" | awk '{print $1}')"
+	if [[ ! "$want" =~ ^[0-9a-f]{64}$ || "$want" != "$actual" ]]; then
+		rm -rf "$tmp"
+		die "The download of vault-player does not match its checksum. Nothing was changed."
+	fi
+	unzip -q "$tmp/vault-player.zip" -d "$tmp/unpacked"
+	[[ -f "$tmp/unpacked/vault-player/index.php" ]] || {
+		rm -rf "$tmp"
+		die "The vault-player download has an unexpected layout. Nothing was changed."
+	}
+	install -d -m 0755 "$WEB_DIR"
+	rm -rf "$WEB_DIR/app" "$WEB_DIR/index.php"
+	cp -a "$tmp/unpacked/vault-player/." "$WEB_DIR/"
+	chown -R root:root "$WEB_DIR"
+	find "$WEB_DIR" -type d -exec chmod 0755 {} +
+	find "$WEB_DIR" -type f -exec chmod 0644 {} +
+	install -d -m 0700 -o www-data -g www-data "$WEB_DIR/data"
+	chown -R www-data:www-data "$WEB_DIR/data"
+	rm -rf "$tmp"
+	ok "vault-player $(sed -n "s/^define('APP_VERSION', '\(.*\)');.*/\1/p" "$WEB_DIR/index.php") installed in $WEB_DIR (checked against its checksum)"
+}
+
+# player_web_off — the web player on this server is no longer reachable;
+# its files and accounts stay for "sudo cryptbridge player web".
+player_web_off() {
+	require_root player web off
+	load_settings
+	load_user
+	CB_WEB="off"
+	save_settings
+	install_player
+	ok "The web player on this server is off. Its accounts stay; on again:  sudo cryptbridge player web"
+}
+
+# write_player_program — the player service, a Python program without
+# anything beyond Python itself (ffmpeg only for cutting and converting).
+# Its tests: linux/tests/player_test.py.
+write_player_program() {
+	cat <<'PYTHON_PLAYER'
+#!/usr/bin/env python3
+# CryptBridge (https://github.com/burnersen/CryptBridge)
+# Copyright (C) 2026 burnersen
+# SPDX-License-Identifier: GPL-3.0-only
+#
+# CryptBridge player service: lets a web player (vault-player) show the
+# vaults in a browser. Written by the setup (setup.sh), run by systemd as the
+# desktop user (who owns the vault folders) on 127.0.0.1 only; Caddy hands it
+# everything below https://ADDRESS/.player/ with that prefix taken off.
+#
+# It knows no accounts. A paired web player signs short-lived tokens with a
+# key of its own (HMAC-SHA256); every request needs one:
+#
+#   token   = ID "." base64url(JSON) "." base64url(HMAC(key, ID "." base64url(JSON)))
+#   JSON    = {"s": "r" (read) or "a" (admin), "p": path the token is for
+#              ("/" = all, a folder = everything below it), "e": expiry
+#              (Unix time), "u": the user's name (for the log only)}
+#
+# GET  /v1/ping                 is the token good, what is allowed
+# GET  /v1/list?path=           a folder as JSON
+# GET  /v1/file/PATH            a file, with Range (seeking in videos)
+# GET  /v1/probe?path=          codecs and length of a video (ffprobe)
+# GET  /v1/trash?vault=          admin: what is in the trash of a vault
+# POST /v1/op                   admin: mkdir, rename, move, trash, restore, delete
+# PUT  /v1/upload?path=&offset= admin: upload in parts, "&done=1" with the last
+# POST /v1/job                  admin: remux (MKV to MP4) or cut, lossless (ffmpeg)
+# GET  /v1/jobs                 admin: the jobs and their progress
+# POST /v1/job/cancel           admin: stop a job
+#
+# The token travels in "Authorization: Bearer TOKEN" or, where a browser
+# cannot set a header (<video src>), as "?t=TOKEN".
+#
+#   python3 player.py serve --root DIR --addr 127.0.0.1:8091 --config FILE --work DIR
+
+import base64
+import hashlib
+import hmac
+import json
+import os
+import posixpath
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+VERSION = "1"
+TRASH = ".trash"
+TRASH_DAYS = 30
+MAX_READ_TOKEN = 2 * 86400  # longer tokens are refused, whatever the player signs
+MAX_ADMIN_TOKEN = 3600
+CHUNK = 1024 * 1024
+MAX_UPLOAD_PART = 64 * 1024 * 1024
+MAX_JSON = 1024 * 1024
+JOBS_KEPT = 30
+NAME_MAX = 200
+
+MEDIA_TYPES = {
+    ".mp4": "video/mp4", ".m4v": "video/mp4", ".mov": "video/quicktime", ".mkv": "video/x-matroska",
+    ".webm": "video/webm", ".avi": "video/x-msvideo", ".ts": "video/mp2t", ".m2ts": "video/mp2t",
+    ".mpg": "video/mpeg", ".mpeg": "video/mpeg", ".wmv": "video/x-ms-wmv", ".ogv": "video/ogg",
+    ".mp3": "audio/mpeg", ".m4a": "audio/mp4", ".aac": "audio/aac", ".flac": "audio/flac",
+    ".ogg": "audio/ogg", ".opus": "audio/ogg", ".wav": "audio/wav",
+    ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp", ".gif": "image/gif",
+    ".srt": "text/plain; charset=utf-8", ".vtt": "text/vtt; charset=utf-8", ".ass": "text/plain; charset=utf-8",
+    ".txt": "text/plain; charset=utf-8", ".nfo": "text/plain; charset=utf-8", ".pdf": "application/pdf",
+}
+# Audio a browser plays inside MP4 almost everywhere; anything else becomes AAC on remux.
+BROWSER_AUDIO = {"aac", "mp3", "opus", "flac"}
+TEXT_SUBTITLES = {"subrip", "ass", "ssa", "webvtt", "mov_text", "text"}
+
+
+class Refused(Exception):
+    """An answer to the client: HTTP status and a short English reason."""
+
+    def __init__(self, status, reason):
+        super().__init__(reason)
+        self.status = status
+        self.reason = reason
+
+
+def log(level, message, **fields):
+    extra = " ".join(f"{k}={json.dumps(v, ensure_ascii=False)}" for k, v in fields.items())
+    print(f"{level} {message} {extra}".rstrip(), file=sys.stderr, flush=True)
+
+
+# --- tokens -------------------------------------------------------------------
+
+
+def b64e(data):
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+
+def b64d(text):
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
+def sign(client_id, key, payload):
+    """Makes a token (the web player does the same in PHP; used by the tests)."""
+    body = b64e(json.dumps(payload, separators=(",", ":")).encode())
+    mac = hmac.new(key, f"{client_id}.{body}".encode(), hashlib.sha256).digest()
+    return f"{client_id}.{body}.{b64e(mac)}"
+
+
+def check_token(token, clients, now=None):
+    """The client and the claims of a good token. Refused(401) for a forged
+    one (fail2ban counts those), Refused(403) for an expired one."""
+    now = time.time() if now is None else now
+    parts = (token or "").split(".")
+    if len(parts) != 3 or not all(parts):
+        raise Refused(401, "no valid token")
+    client = clients.get(parts[0])
+    if client is None:
+        raise Refused(401, "unknown player")
+    want = hmac.new(client["key"], f"{parts[0]}.{parts[1]}".encode(), hashlib.sha256).digest()
+    try:
+        got = b64d(parts[2])
+        claims = json.loads(b64d(parts[1]))
+    except (ValueError, TypeError):
+        raise Refused(401, "no valid token")
+    if not hmac.compare_digest(want, got):
+        raise Refused(401, "wrong signature")
+    if not isinstance(claims, dict):
+        raise Refused(401, "no valid token")
+    scope, path, expiry = claims.get("s"), claims.get("p"), claims.get("e")
+    if scope not in ("r", "a") or not isinstance(path, str) or not isinstance(expiry, int):
+        raise Refused(401, "no valid token")
+    if expiry < now:
+        raise Refused(403, "token expired")
+    if expiry > now + (MAX_ADMIN_TOKEN if scope == "a" else MAX_READ_TOKEN) + 60:
+        raise Refused(403, "token valid for too long")
+    if scope == "a" and not client.get("admin"):
+        raise Refused(403, "this player may only read")
+    return client, {"scope": scope, "path": clean_path(path), "user": str(claims.get("u", ""))[:60]}
+
+
+def covers(token_path, path):
+    """Whether a token for token_path allows path (itself or below it)."""
+    if token_path == "/":
+        return True
+    return path == token_path or path.startswith(token_path + "/")
+
+
+# --- paths --------------------------------------------------------------------
+
+
+def clean_path(path):
+    """A path inside the vault folder, always starting with "/", without
+    "..", empty or control characters. Refused(400) otherwise."""
+    if not isinstance(path, str) or "\x00" in path or "\\" in path or len(path) > 4000:
+        raise Refused(400, "invalid path")
+    if any(ord(c) < 32 for c in path):
+        raise Refused(400, "invalid path")
+    parts = [p for p in path.split("/") if p not in ("", ".")]
+    if any(p == ".." for p in parts):
+        raise Refused(400, "invalid path")
+    return "/" + "/".join(parts)
+
+
+def valid_name(name):
+    if not isinstance(name, str) or not name.strip() or len(name) > NAME_MAX:
+        return False
+    if name in (".", "..") or "/" in name or "\\" in name or name.startswith("."):
+        return False
+    return not any(ord(c) < 32 or c in '<>:"|?*' for c in name)
+
+
+def is_hidden(path):
+    return any(p.startswith(".") for p in path.split("/") if p)
+
+
+def in_trash(path):
+    parts = [p for p in path.split("/") if p]
+    return len(parts) >= 2 and parts[1] == TRASH
+
+
+def vault_of(path):
+    parts = [p for p in path.split("/") if p]
+    return parts[0] if parts else ""
+
+
+class Store:
+    """The vault folder: every path the clients name is resolved here."""
+
+    def __init__(self, root):
+        self.root = os.path.realpath(root)
+
+    def real(self, path):
+        full = os.path.realpath(os.path.join(self.root, path.lstrip("/")))
+        if full != self.root and not full.startswith(self.root + os.sep):
+            raise Refused(400, "invalid path")
+        return full
+
+    def list(self, path):
+        folder = self.real(path)
+        if not os.path.isdir(folder):
+            raise Refused(404, "no such folder")
+        entries = []
+        with os.scandir(folder) as it:
+            for entry in it:
+                if entry.name.startswith("."):
+                    continue
+                try:
+                    st = entry.stat()
+                    is_dir = entry.is_dir()
+                except OSError:
+                    continue
+                entries.append({"name": entry.name, "dir": is_dir, "size": 0 if is_dir else st.st_size, "mtime": int(st.st_mtime)})
+        entries.sort(key=lambda e: (not e["dir"], e["name"].lower()))
+        return entries
+
+    def unique(self, folder, name):
+        """name, or "name (2).ext" ... if it exists in folder already."""
+        stem, ext = os.path.splitext(name)
+        candidate, n = name, 2
+        while os.path.lexists(os.path.join(folder, candidate)):
+            candidate = f"{stem} ({n}){ext}"
+            n += 1
+        return candidate
+
+
+# --- trash --------------------------------------------------------------------
+
+
+def trash(store, path):
+    """Moves path into the trash of its vault: VAULT/.trash/STAMP-ID/NAME,
+    with its old place in STAMP-ID.json. A rename, so nothing travels."""
+    vault = vault_of(path)
+    src = store.real(path)
+    slot = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
+    folder = store.real(f"/{vault}/{TRASH}/{slot}")
+    os.makedirs(folder, exist_ok=True)
+    os.rename(src, os.path.join(folder, os.path.basename(src)))
+    with open(folder + ".json", "w", encoding="utf-8") as f:
+        json.dump({"from": path, "at": int(time.time())}, f)
+    return f"/{vault}/{TRASH}/{slot}"
+
+
+def restore(store, path):
+    parts = [p for p in path.split("/") if p]
+    if len(parts) != 3 or parts[1] != TRASH:
+        raise Refused(400, "only a whole trash entry can be restored")
+    slot = store.real(path)
+    try:
+        with open(slot + ".json", encoding="utf-8") as f:
+            origin = clean_path(json.load(f)["from"])
+    except (OSError, ValueError, KeyError):
+        raise Refused(409, "the old place of this entry is unknown")
+    if vault_of(origin) != parts[0]:
+        raise Refused(409, "the old place of this entry is unknown")
+    names = os.listdir(slot)
+    if len(names) != 1:
+        raise Refused(409, "this trash entry is damaged")
+    target_dir = store.real(posixpath.dirname(origin))
+    os.makedirs(target_dir, exist_ok=True)
+    name = store.unique(target_dir, posixpath.basename(origin))
+    os.rename(os.path.join(slot, names[0]), os.path.join(target_dir, name))
+    os.rmdir(slot)
+    os.remove(slot + ".json")
+    return posixpath.join(posixpath.dirname(origin), name)
+
+
+def trash_list(store, vault):
+    """The entries in the trash of a vault, newest first."""
+    folder = store.real(f"{vault}/{TRASH}")
+    if not os.path.isdir(folder):
+        return []
+    entries = []
+    for name in os.listdir(folder):
+        if not name.endswith(".json"):
+            continue
+        slot = os.path.join(folder, name[:-5])
+        try:
+            with open(os.path.join(folder, name), encoding="utf-8") as f:
+                meta = json.load(f)
+            inner = os.listdir(slot)
+        except (OSError, ValueError):
+            continue
+        if len(inner) != 1:
+            continue
+        full = os.path.join(slot, inner[0])
+        is_dir = os.path.isdir(full)
+        entries.append({"path": f"{vault}/{TRASH}/{name[:-5]}", "name": inner[0], "from": meta.get("from", ""),
+                        "at": int(meta.get("at", 0)), "dir": is_dir, "size": 0 if is_dir else os.path.getsize(full),
+                        "purge": int(meta.get("at", 0)) + TRASH_DAYS * 86400})
+    entries.sort(key=lambda e: -e["at"])
+    return entries
+
+
+def purge_trash(store, now=None):
+    """Deletes trash entries older than TRASH_DAYS. Errors are only logged."""
+    now = time.time() if now is None else now
+    try:
+        vaults = os.listdir(store.root)
+    except OSError:
+        return
+    for vault in vaults:
+        folder = os.path.join(store.root, vault, TRASH)
+        if not os.path.isdir(folder):
+            continue
+        for name in os.listdir(folder):
+            if not name.endswith(".json"):
+                continue
+            meta = os.path.join(folder, name)
+            try:
+                with open(meta, encoding="utf-8") as f:
+                    at = int(json.load(f).get("at", 0))
+            except (OSError, ValueError):
+                continue
+            if now - at < TRASH_DAYS * 86400:
+                continue
+            try:
+                shutil.rmtree(meta[:-5], ignore_errors=False)
+                os.remove(meta)
+                log("info", "trash entry deleted after 30 days", entry=f"/{vault}/{TRASH}/{name[:-5]}")
+            except OSError as e:
+                log("warn", "could not delete an old trash entry", entry=name, cause=str(e))
+
+
+# --- ffmpeg -------------------------------------------------------------------
+
+
+def probe(path):
+    """Codecs and length of a media file, from ffprobe."""
+    if not shutil.which("ffprobe"):
+        raise Refused(501, "ffprobe is not installed")
+    out = subprocess.run(
+        ["ffprobe", "-v", "error", "-print_format", "json", "-show_format", "-show_streams", path],
+        capture_output=True, timeout=120, check=False)
+    if out.returncode != 0:
+        raise Refused(422, "not a media file ffprobe understands")
+    data = json.loads(out.stdout or b"{}")
+    streams = []
+    for s in data.get("streams", []):
+        kind = s.get("codec_type")
+        if kind not in ("video", "audio", "subtitle"):
+            continue
+        if kind == "video" and (s.get("disposition") or {}).get("attached_pic"):
+            continue
+        tags = s.get("tags") or {}
+        item = {"type": kind, "codec": s.get("codec_name", "?"), "lang": tags.get("language", ""), "title": tags.get("title", "")}
+        if kind == "video":
+            item.update(width=s.get("width"), height=s.get("height"), profile=s.get("profile", ""),
+                        pix_fmt=s.get("pix_fmt", ""), tag=s.get("codec_tag_string", ""))
+        if kind == "audio":
+            item.update(channels=s.get("channels"))
+        streams.append(item)
+    fmt = data.get("format") or {}
+    try:
+        duration = float(fmt.get("duration") or 0)
+    except ValueError:
+        duration = 0.0
+    return {"format": fmt.get("format_name", ""), "duration": duration, "size": int(fmt.get("size") or 0), "streams": streams}
+
+
+def remux_args(src, info, dst):
+    """ffmpeg arguments for MKV (or anything) to MP4 without touching the
+    picture: video copied, audio copied if browsers play it in MP4, else AAC,
+    text subtitles as mov_text, picture subtitles dropped."""
+    args = ["-i", src, "-map", "0:v:0"]
+    audio = [s for s in info["streams"] if s["type"] == "audio"]
+    subs = [s for s in info["streams"] if s["type"] == "subtitle"]
+    for i, s in enumerate(audio):
+        args += ["-map", f"0:a:{i}"]
+        if s["codec"] in BROWSER_AUDIO:
+            args += [f"-c:a:{i}", "copy"]
+        else:
+            args += [f"-c:a:{i}", "aac", f"-b:a:{i}", "192k" if (s.get("channels") or 2) <= 2 else "384k"]
+    text = [i for i, s in enumerate(subs) if s["codec"] in TEXT_SUBTITLES]
+    for n, i in enumerate(text):
+        args += ["-map", f"0:s:{i}", f"-c:s:{n}", "mov_text"]
+    args += ["-c:v", "copy"]
+    video = next((s for s in info["streams"] if s["type"] == "video"), None)
+    if video and video["codec"] == "hevc":
+        args += ["-tag:v", "hvc1"]  # Safari plays H.265 in MP4 only with this tag
+    args += ["-movflags", "+faststart", "-f", "mp4", dst]
+    return args
+
+
+def cut_args(src, start, end, dst, fmt, info):
+    """One segment without re-encoding: starts at the key frame before start.
+    MKV keeps every track; MP4 keeps picture and sound."""
+    args = ["-ss", f"{start:.3f}", "-to", f"{end:.3f}", "-i", src]
+    if fmt == "mkv":
+        args += ["-map", "0", "-c", "copy"]
+    else:
+        args += ["-map", "0:v:0", "-map", "0:a?", "-c", "copy"]
+        if any(s["type"] == "video" and s["codec"] == "hevc" for s in info["streams"]):
+            args += ["-tag:v", "hvc1"]
+    args += ["-avoid_negative_ts", "make_zero", "-f", "matroska" if fmt == "mkv" else fmt, dst]
+    return args
+
+
+def output_format(name):
+    ext = os.path.splitext(name)[1].lower()
+    return {".mkv": "mkv", ".mp4": "mp4", ".m4v": "mp4", ".mov": "mov", ".webm": "webm"}.get(ext, "mkv")
+
+
+class Job:
+    def __init__(self, kind, path, user, params):
+        self.id = uuid.uuid4().hex[:12]
+        self.kind, self.path, self.user, self.params = kind, path, user, params
+        self.state = "waiting"  # waiting, running, copying, done, failed, cancelled
+        self.progress = 0.0
+        self.message = ""
+        self.result = []
+        self.created = int(time.time())
+        self.process = None
+        self.cancelled = False
+
+    def view(self):
+        return {"id": self.id, "kind": self.kind, "path": self.path, "user": self.user, "state": self.state,
+                "progress": round(self.progress, 3), "message": self.message, "result": self.result, "created": self.created}
+
+
+class Jobs:
+    """One ffmpeg job at a time, in the order they came. The work happens in
+    a local folder; only the finished file is copied into the vault."""
+
+    def __init__(self, store, work):
+        self.store, self.work = store, work
+        self.items = []
+        self.lock = threading.Lock()
+        self.wake = threading.Condition(self.lock)
+        threading.Thread(target=self.loop, daemon=True).start()
+
+    def add(self, job):
+        with self.lock:
+            self.items.append(job)
+            done = [j for j in self.items if j.state in ("done", "failed", "cancelled")]
+            for old in done[:-JOBS_KEPT]:
+                self.items.remove(old)
+            self.wake.notify()
+        return job
+
+    def find(self, job_id):
+        with self.lock:
+            return next((j for j in self.items if j.id == job_id), None)
+
+    def views(self):
+        with self.lock:
+            return [j.view() for j in reversed(self.items)]
+
+    def cancel(self, job_id):
+        job = self.find(job_id)
+        if job is None:
+            raise Refused(404, "no such job")
+        job.cancelled = True
+        if job.state == "waiting":
+            job.state = "cancelled"
+        elif job.process is not None:
+            job.process.terminate()
+
+    def loop(self):
+        while True:
+            with self.lock:
+                while not any(j.state == "waiting" for j in self.items):
+                    self.wake.wait()
+                job = next(j for j in self.items if j.state == "waiting")
+                job.state = "running"
+            try:
+                self.run(job)
+                job.state = "done"
+                job.progress = 1.0
+                log("info", "job done", job=job.kind, path=job.path, user=job.user, result=job.result)
+            except Refused as e:
+                job.state, job.message = ("cancelled" if job.cancelled else "failed"), e.reason
+                log("warn", "job failed", job=job.kind, path=job.path, cause=e.reason)
+            except Exception as e:  # a job must never stop the loop
+                job.state, job.message = ("cancelled" if job.cancelled else "failed"), str(e)[:300]
+                log("error", "job failed", job=job.kind, path=job.path, cause=str(e))
+            finally:
+                job.process = None
+
+    def ffmpeg(self, job, args, duration, share, base):
+        """Runs ffmpeg; progress from base to base+share of the job."""
+        # Low priority: streaming to the players comes first.
+        nice = ["nice", "-n", "10"] if shutil.which("nice") else []
+        cmd = nice + ["ffmpeg", "-hide_banner", "-nostdin", "-y", "-loglevel", "error", "-progress", "pipe:1"] + args
+        job.process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        errors = []
+        threading.Thread(target=lambda: errors.extend(job.process.stderr.read().splitlines()[-5:]), daemon=True).start()
+        for line in job.process.stdout:
+            if line.startswith("out_time_us=") and duration > 0:
+                try:
+                    job.progress = base + share * min(1.0, int(line.split("=", 1)[1]) / 1e6 / duration)
+                except ValueError:
+                    pass
+        code = job.process.wait()
+        if job.cancelled:
+            raise Refused(499, "cancelled")
+        if code != 0:
+            raise Refused(500, "ffmpeg: " + (" ".join(errors) or f"exit code {code}"))
+
+    def check_space(self, need):
+        os.makedirs(self.work, exist_ok=True)
+        free = shutil.disk_usage(self.work).free
+        if free < need + 512 * 1024 * 1024:
+            raise Refused(507, f"not enough free disk space on the server for this job (needs about {need // 2**30 + 1} GB)")
+
+    def deliver(self, job, tmp, folder, name, base):
+        """Copies the finished file into the vault, under a free name."""
+        job.state = "copying"
+        target = os.path.join(folder, self.store.unique(folder, name))
+        size, done = os.path.getsize(tmp), 0
+        partial = os.path.join(folder, "." + os.path.basename(target) + ".part")
+        with open(tmp, "rb") as src, open(partial, "wb") as dst:
+            while True:
+                if job.cancelled:
+                    dst.close()
+                    os.remove(partial)
+                    raise Refused(499, "cancelled")
+                block = src.read(CHUNK * 8)
+                if not block:
+                    break
+                dst.write(block)
+                done += len(block)
+                job.progress = base + (1 - base) * done / max(size, 1)
+        os.rename(partial, target)
+        os.remove(tmp)
+        rel = "/" + os.path.relpath(target, self.store.root).replace(os.sep, "/")
+        job.result.append(rel)
+        return rel
+
+    def run(self, job):
+        if not shutil.which("ffmpeg"):
+            raise Refused(501, "ffmpeg is not installed")
+        src = self.store.real(job.path)
+        if not os.path.isfile(src):
+            raise Refused(404, "no such file")
+        info = probe(src)
+        folder = os.path.dirname(src)
+        stem, ext = os.path.splitext(os.path.basename(src))
+        workdir = os.path.join(self.work, job.id)
+        os.makedirs(workdir, exist_ok=True)
+        try:
+            if job.kind == "remux":
+                self.check_space(info["size"] or os.path.getsize(src))
+                tmp = os.path.join(workdir, "out.mp4")
+                self.ffmpeg(job, remux_args(src, info, tmp), info["duration"], 0.7, 0.0)
+                self.deliver(job, tmp, folder, stem + ".mp4", 0.7)
+            else:
+                self.cut(job, src, info, workdir, folder, stem, ext)
+            if job.params.get("trash_original"):
+                trash(self.store, job.path)
+                job.message = "original moved to the trash"
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
+
+    def cut(self, job, src, info, workdir, folder, stem, ext):
+        segments = job.params["segments"]
+        fmt = job.params.get("format") or output_format(src)
+        out_ext = {"mkv": ".mkv", "mp4": ".mp4", "mov": ".mov", "webm": ".webm"}[fmt]
+        total = sum(b - a for a, b in segments)
+        self.check_space(int((info["size"] or os.path.getsize(src)) * min(1.0, total / max(info["duration"], 1)) * 1.1))
+        parts, done = [], 0.0
+        for i, (a, b) in enumerate(segments):
+            part = os.path.join(workdir, f"part{i}{out_ext}")
+            self.ffmpeg(job, cut_args(src, a, b, part, fmt, info), b - a, 0.6 * (b - a) / total, 0.6 * done / total)
+            done += b - a
+            parts.append(part)
+        if job.params.get("join", True) and len(parts) > 1:
+            listing = os.path.join(workdir, "list.txt")
+            with open(listing, "w", encoding="utf-8") as f:
+                for p in parts:
+                    f.write("file '" + p.replace("'", "'\\''") + "'\n")
+            joined = os.path.join(workdir, "joined" + out_ext)
+            self.ffmpeg(job, ["-f", "concat", "-safe", "0", "-i", listing, "-map", "0", "-c", "copy",
+                              "-f", "matroska" if fmt == "mkv" else fmt, joined], total, 0.1, 0.6)
+            parts = [joined]
+        base = 0.7
+        for i, part in enumerate(parts):
+            name = f"{stem}-cut{out_ext}" if len(parts) == 1 else f"{stem}-cut{i + 1}{out_ext}"
+            self.deliver(job, part, folder, name, base + 0.3 * i / len(parts))
+
+
+# --- HTTP ---------------------------------------------------------------------
+
+
+class Service:
+    def __init__(self, root, config, work):
+        self.store = Store(root)
+        self.config_file = config
+        self.work = work
+        self.jobs = Jobs(self.store, work)
+        self._clients, self._mtime = {}, None
+        self.lock = threading.Lock()
+
+    def clients(self):
+        """The paired players, read again whenever the file changes."""
+        try:
+            mtime = os.stat(self.config_file).st_mtime
+        except OSError:
+            return {}
+        with self.lock:
+            if mtime != self._mtime:
+                try:
+                    with open(self.config_file, encoding="utf-8") as f:
+                        data = json.load(f)
+                    clients = {}
+                    for c in data.get("clients", []):
+                        clients[c["id"]] = {"id": c["id"], "key": b64d(c["key"]), "origin": c.get("origin", ""),
+                                            "admin": bool(c.get("admin")), "name": c.get("name", "")}
+                    self._clients, self._mtime = clients, mtime
+                except (OSError, ValueError, KeyError) as e:
+                    log("error", "player settings unreadable, no player is let in", cause=str(e))
+                    self._clients, self._mtime = {}, mtime
+            return self._clients
+
+    def origins(self):
+        return {c["origin"] for c in self.clients().values() if c["origin"]}
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "CryptBridge-player"
+    sys_version = ""
+    service = None  # set by serve()
+
+    def log_message(self, fmt, *args):
+        pass  # Caddy logs every request already
+
+    # -- answers --
+
+    def cors(self):
+        origin = self.headers.get("Origin", "")
+        if origin and origin in self.service.origins():
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
+            self.send_header("Access-Control-Expose-Headers", "Content-Range, Content-Length, Accept-Ranges")
+
+    def common(self):
+        self.cors()
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+
+    def send_json(self, data, status=200):
+        body = json.dumps(data, ensure_ascii=False).encode()
+        self.send_response(status)
+        self.common()
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def refuse(self, e):
+        if e.status in (401, 403):
+            log("warn", "refused", status=e.status, reason=e.reason, path=self.path.split("?")[0][:200])
+        self.send_json({"error": e.reason}, e.status)
+
+    # -- request parts --
+
+    def query(self):
+        return urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+
+    def param(self, name, default=None):
+        values = self.query().get(name)
+        return values[0] if values else default
+
+    def auth(self, need_admin=False):
+        header = self.headers.get("Authorization", "")
+        token = header[7:] if header.startswith("Bearer ") else self.param("t", "")
+        client, claims = check_token(token, self.service.clients())
+        if need_admin and claims["scope"] != "a":
+            raise Refused(403, "needs an admin token")
+        claims["client"] = client
+        return claims
+
+    def allowed(self, claims, path, admin=False):
+        path = clean_path(path)
+        if not covers(claims["path"], path):
+            raise Refused(403, "the token is not for this path")
+        if is_hidden(path) and not (admin and in_trash(path)):
+            raise Refused(404, "no such file")
+        return path
+
+    def body_json(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        if length <= 0 or length > MAX_JSON:
+            raise Refused(400, "missing or too large request")
+        try:
+            data = json.loads(self.rfile.read(length))
+        except ValueError:
+            raise Refused(400, "invalid JSON")
+        if not isinstance(data, dict):
+            raise Refused(400, "invalid JSON")
+        return data
+
+    def route(self):
+        return urllib.parse.unquote(urllib.parse.urlsplit(self.path).path)
+
+    # -- methods --
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        origin = self.headers.get("Origin", "")
+        if origin and origin in self.service.origins():
+            self.cors()
+            self.send_header("Access-Control-Allow-Methods", "GET, HEAD, POST, PUT, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, Range")
+            self.send_header("Access-Control-Max-Age", "600")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_HEAD(self):
+        self.do_GET()
+
+    def do_GET(self):
+        try:
+            route = self.route()
+            if route == "/v1/ping":
+                claims = self.auth()
+                self.send_json({"ok": True, "version": VERSION, "admin": claims["client"]["admin"], "scope": claims["scope"],
+                                "ffmpeg": bool(shutil.which("ffmpeg")), "user": claims["user"]})
+            elif route == "/v1/list":
+                claims = self.auth()
+                path = self.allowed(claims, self.param("path", "/"))
+                self.send_json({"path": path, "entries": self.service.store.list(path)})
+            elif route.startswith("/v1/file/"):
+                claims = self.auth()
+                path = self.allowed(claims, route[len("/v1/file"):], claims["scope"] == "a")
+                self.send_file(path)
+            elif route == "/v1/probe":
+                claims = self.auth()
+                path = self.allowed(claims, self.param("path", ""))
+                full = self.service.store.real(path)
+                if not os.path.isfile(full):
+                    raise Refused(404, "no such file")
+                self.send_json(probe(full))
+            elif route == "/v1/trash":
+                claims = self.auth(need_admin=True)
+                vault = self.allowed(claims, "/" + self.param("vault", ""))
+                if vault.count("/") != 1 or vault == "/":
+                    raise Refused(400, "name a vault")
+                self.send_json({"entries": trash_list(self.service.store, vault)})
+            elif route == "/v1/jobs":
+                self.auth(need_admin=True)
+                self.send_json({"jobs": self.service.jobs.views()})
+            else:
+                raise Refused(404, "unknown address")
+        except Refused as e:
+            self.refuse(e)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except OSError as e:
+            log("error", "file system", cause=str(e))
+            self.refuse(Refused(500, "the vault folder did not answer: " + (e.strerror or "error")))
+
+    def send_file(self, path):
+        full = self.service.store.real(path)
+        if not os.path.isfile(full):
+            raise Refused(404, "no such file")
+        size = os.path.getsize(full)
+        start, end, status = 0, size - 1, 200
+        wanted = self.headers.get("Range", "")
+        m = re.fullmatch(r"bytes=(\d*)-(\d*)", wanted.strip())
+        if wanted and m and (m.group(1) or m.group(2)):
+            if m.group(1):
+                start = int(m.group(1))
+                end = min(int(m.group(2)), size - 1) if m.group(2) else size - 1
+            else:
+                start = max(0, size - int(m.group(2)))
+            if start > end or start >= size:
+                self.send_response(416)
+                self.common()
+                self.send_header("Content-Range", f"bytes */{size}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            status = 206
+        ext = os.path.splitext(full)[1].lower()
+        ctype = MEDIA_TYPES.get(ext, "application/octet-stream")
+        self.send_response(status)
+        self.common()
+        self.send_header("Content-Type", ctype)
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(end - start + 1))
+        if status == 206:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        name = urllib.parse.quote(os.path.basename(full))
+        disposition = "attachment" if self.param("dl") == "1" else "inline"
+        self.send_header("Content-Disposition", f"{disposition}; filename*=UTF-8''{name}")
+        # Nothing served here may run as a page of this address.
+        self.send_header("Content-Security-Policy", "default-src 'none'; sandbox")
+        self.send_header("Cache-Control", "private, max-age=3600")
+        self.end_headers()
+        if self.command == "HEAD":
+            return
+        with open(full, "rb") as f:
+            f.seek(start)
+            left = end - start + 1
+            while left > 0:
+                block = f.read(min(CHUNK, left))
+                if not block:
+                    break
+                self.wfile.write(block)
+                left -= len(block)
+
+    def do_POST(self):
+        try:
+            route = self.route()
+            claims = self.auth(need_admin=True)
+            data = self.body_json()
+            if route == "/v1/op":
+                self.send_json(self.operation(claims, data))
+            elif route == "/v1/job":
+                self.send_json(self.new_job(claims, data))
+            elif route == "/v1/job/cancel":
+                self.service.jobs.cancel(str(data.get("id", "")))
+                self.send_json({"ok": True})
+            else:
+                raise Refused(404, "unknown address")
+        except Refused as e:
+            self.refuse(e)
+        except FileNotFoundError:
+            self.refuse(Refused(404, "no such file or folder"))
+        except FileExistsError:
+            self.refuse(Refused(409, "a file or folder of that name exists already"))
+        except OSError as e:
+            log("error", "file system", cause=str(e))
+            if e.errno == 18:  # EXDEV
+                self.refuse(Refused(409, "files can only be moved inside one vault"))
+            else:
+                self.refuse(Refused(500, "the vault folder refused: " + (e.strerror or "error")))
+
+    def operation(self, claims, data):
+        op = data.get("op")
+        store = self.service.store
+        path = self.allowed(claims, str(data.get("path", "")), admin=True)
+        if path.count("/") < 2 and op != "mkdir":
+            raise Refused(403, "the folder of a vault itself cannot be changed here")
+        user = claims["user"]
+        if op == "mkdir":
+            name = data.get("name")
+            if not valid_name(name) or path == "/":
+                raise Refused(400, "invalid name")
+            target = store.real(path)
+            os.mkdir(os.path.join(target, name))
+            result = posixpath.join(path, name)
+        elif op == "rename":
+            name = data.get("name")
+            if not valid_name(name) or in_trash(path):
+                raise Refused(400, "invalid name")
+            src = store.real(path)
+            dst = os.path.join(os.path.dirname(src), name)
+            if os.path.lexists(dst) and os.path.normcase(dst) != os.path.normcase(src):
+                raise FileExistsError
+            os.rename(src, dst)
+            result = posixpath.join(posixpath.dirname(path), name)
+        elif op == "move":
+            to = self.allowed(claims, str(data.get("to", "")), admin=True)
+            if vault_of(to) != vault_of(path):
+                raise Refused(409, "files can only be moved inside one vault")
+            if in_trash(to) or in_trash(path) or covers(path, to):
+                raise Refused(400, "cannot move there")
+            src, folder = store.real(path), store.real(to)
+            if not os.path.isdir(folder):
+                raise Refused(404, "no such folder")
+            dst = os.path.join(folder, os.path.basename(src))
+            if os.path.lexists(dst):
+                raise FileExistsError
+            os.rename(src, dst)
+            result = posixpath.join(to, posixpath.basename(path))
+        elif op == "trash":
+            if in_trash(path):
+                raise Refused(400, "already in the trash")
+            result = trash(store, path)
+        elif op == "restore":
+            result = restore(store, path)
+        elif op == "delete":
+            parts = [p for p in path.split("/") if p]
+            if len(parts) != 3 or parts[1] != TRASH:
+                raise Refused(400, "only entries in the trash can be deleted for good")
+            shutil.rmtree(store.real(path))
+            try:
+                os.remove(store.real(path) + ".json")
+            except FileNotFoundError:
+                pass
+            result = ""
+        else:
+            raise Refused(400, "unknown operation")
+        log("info", "changed", op=op, path=path, result=result, user=user)
+        return {"ok": True, "path": result}
+
+    def new_job(self, claims, data):
+        kind = data.get("kind")
+        path = self.allowed(claims, str(data.get("path", "")), admin=True)
+        if in_trash(path):
+            raise Refused(400, "restore the file first")
+        params = {"trash_original": bool(data.get("trash_original"))}
+        if kind == "cut":
+            segments = data.get("segments")
+            if not isinstance(segments, list) or not 1 <= len(segments) <= 100:
+                raise Refused(400, "invalid segments")
+            clean = []
+            for seg in segments:
+                if not (isinstance(seg, list) and len(seg) == 2 and all(isinstance(x, (int, float)) for x in seg)):
+                    raise Refused(400, "invalid segments")
+                a, b = float(seg[0]), float(seg[1])
+                if a < 0 or b - a < 0.1:
+                    raise Refused(400, "invalid segments")
+                clean.append([a, b])
+            params["segments"] = clean
+            params["join"] = bool(data.get("join", True))
+            fmt = data.get("format")
+            if fmt not in (None, "", "mkv", "mp4"):
+                raise Refused(400, "invalid format")
+            params["format"] = fmt or None
+        elif kind != "remux":
+            raise Refused(400, "unknown job")
+        job = self.service.jobs.add(Job(kind, path, claims["user"], params))
+        log("info", "job queued", job=kind, path=path, user=claims["user"])
+        return {"ok": True, "job": job.view()}
+
+    def do_PUT(self):
+        try:
+            if self.route() != "/v1/upload":
+                raise Refused(404, "unknown address")
+            claims = self.auth(need_admin=True)
+            path = self.allowed(claims, self.param("path", ""), admin=True)
+            name = posixpath.basename(path)
+            if path.count("/") < 2 or not valid_name(name) or in_trash(path):
+                raise Refused(400, "invalid name")
+            try:
+                offset = int(self.param("offset", "0"))
+            except ValueError:
+                raise Refused(400, "invalid offset")
+            length = int(self.headers.get("Content-Length") or 0)
+            if length < 0 or length > MAX_UPLOAD_PART:
+                raise Refused(413, "part too large")
+            store = self.service.store
+            folder = store.real(posixpath.dirname(path))
+            if not os.path.isdir(folder):
+                raise Refused(404, "no such folder")
+            partial = os.path.join(folder, f".{name}.upload")
+            if offset == 0:
+                if os.path.lexists(os.path.join(folder, name)):
+                    raise FileExistsError
+                mode = "wb"
+            else:
+                if not os.path.isfile(partial) or os.path.getsize(partial) != offset:
+                    have = os.path.getsize(partial) if os.path.isfile(partial) else 0
+                    self.send_json({"error": "offset does not match", "have": have}, 409)
+                    return
+                mode = "ab"
+            with open(partial, mode) as f:
+                left = length
+                while left > 0:
+                    block = self.rfile.read(min(CHUNK, left))
+                    if not block:
+                        raise Refused(400, "upload cut off")
+                    f.write(block)
+                    left -= len(block)
+            result = ""
+            if self.param("done") == "1":
+                target = os.path.join(folder, name)
+                if os.path.lexists(target):
+                    raise FileExistsError
+                os.rename(partial, target)
+                result = path
+                log("info", "uploaded", path=path, size=offset + length, user=claims["user"])
+            self.send_json({"ok": True, "have": offset + length, "path": result})
+        except Refused as e:
+            self.refuse(e)
+        except FileExistsError:
+            self.refuse(Refused(409, "a file of that name exists already"))
+        except OSError as e:
+            log("error", "file system", cause=str(e))
+            self.refuse(Refused(500, "the vault folder refused: " + (e.strerror or "error")))
+
+
+def serve(args):
+    opts = dict(zip(args[::2], args[1::2]))
+    root, addr, config, work = opts["--root"], opts["--addr"], opts["--config"], opts["--work"]
+    host, port = addr.rsplit(":", 1)
+    Handler.service = Service(root, config, work)
+    os.makedirs(work, mode=0o700, exist_ok=True)
+    for name in os.listdir(work):  # leftovers of jobs cut off by a restart
+        shutil.rmtree(os.path.join(work, name), ignore_errors=True)
+
+    def janitor():
+        while True:
+            purge_trash(Handler.service.store)
+            time.sleep(6 * 3600)
+
+    threading.Thread(target=janitor, daemon=True).start()
+    server = ThreadingHTTPServer((host, int(port)), Handler)
+    server.daemon_threads = True
+    # Stop at once: a running ffmpeg job ends with the service anyway.
+    signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
+    log("info", "listening", addr=addr, root=root, players=len(Handler.service.clients()))
+    server.serve_forever()
+
+
+def main(argv):
+    if len(argv) >= 2 and argv[1] == "serve":
+        serve(argv[2:])
+    else:
+        print("usage: player.py serve --root DIR --addr HOST:PORT --config FILE --work DIR", file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
+PYTHON_PLAYER
+}
+
+# ==========================================================================
 # Firewall and fail2ban
 # ==========================================================================
 
@@ -2055,16 +3624,7 @@ setup_firewall() {
 
 setup_fail2ban() {
 	step "Protection against password guessing (fail2ban)"
-	cat >"$F2B_FILTER" <<'EOF'
-# Managed by CryptBridge
-# Counts failed logins at the WebDAV server in Caddy's access log (systemd
-# journal): answer 401 although the client DID send a password. Requests
-# without a password (the usual first request of a WebDAV client) do not
-# count, so a video player never bans itself.
-[Definition]
-failregex = ^.*"remote_ip":"<HOST>".*"Authorization":\[.*"status":401\b
-journalmatch = _SYSTEMD_UNIT=caddy.service
-EOF
+	write_fail2ban_filter
 	cat >"$F2B_JAIL" <<EOF
 $MARKER
 [cryptbridge-webdav]
@@ -2079,6 +3639,23 @@ EOF
 	systemctl enable fail2ban >>"$LOG_FILE" 2>&1
 	systemctl reload-or-restart fail2ban >>"$LOG_FILE" 2>&1 || die "fail2ban did not accept the new rules. Details: journalctl -u fail2ban"
 	ok "8 wrong passwords within 10 minutes block an address for 1 hour"
+}
+
+# write_fail2ban_filter — what fail2ban counts in Caddy's access log.
+write_fail2ban_filter() {
+	cat >"$F2B_FILTER" <<'EOF'
+# Managed by CryptBridge
+# Counts failed logins in Caddy's access log (systemd journal):
+# - WebDAV: answer 401 although the client DID send a password. Requests
+#   without a password (the usual first request of a WebDAV client) do not
+#   count, so a video player never bans itself.
+# - Web players (/.player/): answer 401, a forged or unknown token. An
+#   expired token is answered with 403 and does not count.
+[Definition]
+failregex = ^.*"remote_ip":"<HOST>".*"Authorization":\[.*"status":401\b
+            ^.*"remote_ip":"<HOST>".*"uri":"/\.player/.*"status":401\b
+journalmatch = _SYSTEMD_UNIT=caddy.service
+EOF
 }
 
 # ==========================================================================
@@ -3017,7 +4594,9 @@ show_status() {
 	local unit state
 	printf '\n%sCryptBridge %s%s\n' "$BOLD" "$CRYPTBRIDGE_VERSION" "$RESET"
 	show_vaults
-	for unit in rclone-webdav caddy fail2ban; do
+	local units=(rclone-webdav caddy fail2ban)
+	[[ "$CB_PLAYER" != "on" ]] || units+=(cryptbridge-player)
+	for unit in "${units[@]}"; do
 		if [[ "$unit" == "caddy" && "$CB_STREAMING" == "off" ]]; then
 			info "caddy: switched off (streaming is off, ports 80 and 443 are free)"
 			continue
@@ -3077,6 +4656,7 @@ restart_services() {
 		fi
 	done
 	units+=(rclone-webdav.service)
+	[[ "$CB_PLAYER" != "on" ]] || units+=(cryptbridge-player.service)
 	# Switched off, Caddy stays off: it would take ports 80 and 443 back.
 	[[ "$CB_STREAMING" == "off" ]] || units+=(caddy.service)
 	systemctl restart "${units[@]}"
@@ -3137,6 +4717,7 @@ menu() {
 		info "6) Recent log of the vaults"
 		info "7) Run the setup again (change settings)"
 		info "8) Uninstall"
+		info "9) Web players: your vaults in the browser (vault-player)"
 		info "0) Close"
 		ask choice "Choice" "0"
 		case "$choice" in
@@ -3154,9 +4735,10 @@ menu() {
 			show_traffic
 			continue
 			;;
-		6) journalctl -u "${VAULT_UNIT_PREFIX}*" -u rclone-webdav -n 40 --no-pager || sudo journalctl -u "${VAULT_UNIT_PREFIX}*" -u rclone-webdav -n 40 --no-pager ;;
+		6) journalctl -u "${VAULT_UNIT_PREFIX}*" -u rclone-webdav -u cryptbridge-player -n 40 --no-pager || sudo journalctl -u "${VAULT_UNIT_PREFIX}*" -u rclone-webdav -u cryptbridge-player -n 40 --no-pager ;;
 		7) sudo "$SELF_INSTALLED" setup ;;
 		8) sudo "$SELF_INSTALLED" uninstall ;;
+		9) player_menu ;;
 		0 | "") return ;;
 		esac
 		press_enter
@@ -3240,7 +4822,7 @@ uninstall() {
 	step "Uninstall CryptBridge"
 	info "Your files in the cloud are NOT touched."
 	confirm "Remove the CryptBridge services from this server?" n || exit 0
-	systemctl disable --now rclone-webdav.service >>"$LOG_FILE" 2>&1 || true
+	systemctl disable --now rclone-webdav.service cryptbridge-player.service >>"$LOG_FILE" 2>&1 || true
 	local id
 	for id in $(vault_ids); do
 		select_vault "$id"
@@ -3250,7 +4832,7 @@ uninstall() {
 	done
 	# The one vault of CryptBridge 0.8, if the setup never updated it.
 	systemctl disable --now rclone-mount.service >>"$LOG_FILE" 2>&1 || true
-	rm -f "$OLD_MOUNT_UNIT" "$WEBDAV_UNIT" "$F2B_FILTER" "$F2B_JAIL"
+	rm -f "$OLD_MOUNT_UNIT" "$WEBDAV_UNIT" "$PLAYER_UNIT" "$F2B_FILTER" "$F2B_JAIL"
 	systemctl daemon-reload
 	systemctl reload-or-restart fail2ban >>"$LOG_FILE" 2>&1 || true
 	if [[ -f "$CADDYFILE.before-cryptbridge" ]]; then
@@ -3282,7 +4864,11 @@ uninstall() {
 	if confirm "Delete the cache ($CACHE_DIR)? Files not yet uploaded would be lost." n; then
 		rm -rf "$CACHE_DIR"
 	fi
-	rm -f "$SELF_INSTALLED" "$TRAY_FILE"
+	if [[ -d "$WEB_DIR" ]] && confirm "Delete the web player on this server with its accounts ($WEB_DIR)?" n; then
+		rm -rf "$WEB_DIR"
+	fi
+	rm -f "$SELF_INSTALLED" "$TRAY_FILE" "$PLAYER_FILE"
+	rm -rf "$PLAYER_WORK_DIR"
 	rmdir "$(dirname "$TRAY_FILE")" 2>/dev/null || true
 	ok "CryptBridge removed"
 }
@@ -3375,6 +4961,7 @@ main() {
 		*) die "Unknown choice '$2'. Use: cryptbridge vault (lists them), or: sudo cryptbridge vault add | on NAME | off NAME | delete NAME" ;;
 		esac
 		;;
+	player) player_command "${2:-}" "${3:-}" "${4:-}" ;;
 	restart)
 		require_root restart
 		restart_services
@@ -3382,7 +4969,7 @@ main() {
 	uninstall) uninstall ;;
 	preflight) preflight "${2:-}" ;;
 	version) echo "$CRYPTBRIDGE_VERSION" ;;
-	*) die "Unknown command '$1'. Use: setup, menu, status, traffic, tray, vault [add|on|off|delete], streaming [on|off], restart, uninstall, version" ;;
+	*) die "Unknown command '$1'. Use: setup, menu, status, traffic, tray, vault [add|on|off|delete], streaming [on|off], player [add|code|remove|admin|on|off|web], restart, uninstall, version" ;;
 	esac
 }
 

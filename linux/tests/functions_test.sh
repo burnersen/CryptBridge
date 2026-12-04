@@ -1080,6 +1080,76 @@ if [[ -n "$rclone_bin" ]]; then
 	unset -f rc confirm local_conf key_check
 fi
 
+# --- web player: address, pairing code, Caddy route, the Python tests --------
+(
+	before=$failures
+	CB_USER="$(id -un)" CB_GROUP="$(id -gn)" CB_ADDRESS="vault.example.org" CB_MOUNT_DIR="$CB_TEST_ROOT/home/CryptBridge"
+	mkdir -p "$CONF_DIR" "$(dirname "$CADDYFILE")"
+	check "player: address with path and capitals" "https://player.example.org" "$(normalise_origin ' HTTPS://Player.Example.org/vault/ ')"
+	check "player: address without https" "https://player.example.org:8443" "$(normalise_origin 'player.example.org:8443')"
+	normalise_origin 'http://player.example.org' >/dev/null && r=taken || r=refused
+	check "player: plain http is refused" refused "$r"
+	normalise_origin 'https://a b.org' >/dev/null && r=taken || r=refused
+	check "player: an address with a space is refused" refused "$r"
+
+	write_player_conf '.clients += [{id: "ab12cd34", name: "https://p.example.org", origin: "https://p.example.org", key: "S2V5", admin: true, added: "2026-12-04"}]'
+	check "player: list written, only for root and the user's group" "640" "$(stat -c %a "$PLAYER_CONF")"
+	check "player: found by its address" "ab12cd34" "$(find_player https://p.example.org)"
+	find_player https://other.example.org >/dev/null && r=found || r=none
+	check "player: an unknown address is not found" none "$r"
+	code="$(pairing_code ab12cd34)"
+	body="${code#"$PLAYER_CODE_PREFIX"}"
+	body="$(printf '%s' "$body" | tr -- '-_' '+/')"
+	while ((${#body} % 4)); do body+="="; done
+	check "player: the pairing code names server, ID and key" \
+		'{"v":1,"server":"https://vault.example.org/.player","name":"vault.example.org","id":"ab12cd34","key":"S2V5","admin":true}' \
+		"$(printf '%s' "$body" | base64 -d)"
+	key="$(new_player_key)"
+	[[ "$key" =~ ^[A-Za-z0-9_-]{43}$ ]] && r=good || r="$key"
+	check "player: a new key is 32 bytes in base64url" good "$r"
+
+	CB_PLAYER="on" CB_STREAMING="on"
+	caddy() { :; }
+	write_caddyfile >/dev/null 2>&1
+	grep -q "handle_path /.player/\* {" "$CADDYFILE" && grep -q "reverse_proxy $PLAYER_ADDR" "$CADDYFILE" && r=routed || r=missing
+	check "player: on, Caddy passes /.player/ to the service" routed "$r"
+	grep -q "reverse_proxy $WEBDAV_ADDR" "$CADDYFILE" && r=webdav || r=missing
+	check "player: on, WebDAV stays for everything else" webdav "$r"
+	CB_PLAYER="off"
+	write_caddyfile >/dev/null 2>&1
+	grep -q "/.player" "$CADDYFILE" && r=routed || r=none
+	check "player: off, Caddy passes nothing to it" none "$r"
+	unset -f caddy
+
+	write_player_conf 'del(.clients[] | select(.id == $id))' --arg id ab12cd34
+	check "player: removed from the list" "" "$(player_ids)"
+
+	mkdir -p "$(dirname "$F2B_FILTER")"
+	write_fail2ban_filter
+	regex="$(grep -o '\^\.\*"remote_ip":"<HOST>".*player.*' "$F2B_FILTER")"
+	regex="${regex//<HOST>/[^\"]+}"
+	f2b() { [[ -n "$regex" ]] && grep -P -q "$regex" <<<"$1" && echo counted || echo missed; }
+	check "player: fail2ban counts a forged token" counted \
+		"$(f2b '{"request":{"remote_ip":"203.0.113.9","uri":"/.player/v1/list?path=/","headers":{}},"status":401}')"
+	check "player: fail2ban does not count an expired token" missed \
+		"$(f2b '{"request":{"remote_ip":"203.0.113.9","uri":"/.player/v1/list?path=/","headers":{}},"status":403}')"
+	check "player: fail2ban does not count a WebDAV folder named like it" missed \
+		"$(f2b '{"request":{"remote_ip":"203.0.113.9","uri":"/Films/.player/x","headers":{}},"status":401}')"
+
+	if command -v python3 >/dev/null; then
+		write_player_program >"$CB_TEST_ROOT/player.py"
+		if python3 "$here/player_test.py" "$CB_TEST_ROOT/player.py" >"$CB_TEST_ROOT/player-test.log" 2>&1; then
+			r=passed
+		else
+			r=failed
+			cat "$CB_TEST_ROOT/player-test.log"
+		fi
+		check "player: the tests of the service (player_test.py)" passed "$r"
+	fi
+	exit $((failures - before))
+)
+failures=$((failures + $?))
+
 # --- live part: same check code and key check as the Windows program -------
 if [[ -n "${CB_TEST_CONF:-}" ]]; then
 	rc() { "$CB_TEST_RCLONE" --config "$CB_TEST_CONF" "$@"; }

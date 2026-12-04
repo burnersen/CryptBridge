@@ -138,6 +138,12 @@ something is on its way, the status names it in one line, such as
 | `sudo cryptbridge vault delete NAME` | delete a vault from the server |
 | `cryptbridge streaming` | show the settings for your video player |
 | `sudo cryptbridge streaming off` / `on` | switch streaming off or on |
+| `cryptbridge player` | list the [web players](#web-player-in-the-browser) |
+| `sudo cryptbridge player add` | pair a web player on web space of yours, shows its pairing code |
+| `sudo cryptbridge player web` | install or update the web player on this server itself (`web off` hides it) |
+| `sudo cryptbridge player code ADDRESS` / `remove ADDRESS` | show a pairing code again, or end a pairing |
+| `sudo cryptbridge player admin ADDRESS on` / `off` | may the admins of that web player change files? |
+| `sudo cryptbridge player off` / `on` | switch all web players off or on (the pairings stay) |
 | `sudo cryptbridge setup` | run the setup again |
 | `sudo cryptbridge uninstall` | remove everything except your files in the cloud |
 
@@ -220,6 +226,61 @@ On a server without a desktop, the setup skips the icon and installs nothing for
 Python program (`/usr/local/lib/cryptbridge/tray.py`) that only shows what `cryptbridge traffic`
 reports; it changes nothing and sends nothing anywhere.
 
+## Web player in the browser
+
+Infuse and other players need an app. With [vault-player](https://github.com/burnersen/vault-player) your
+films also play **in any browser**, on the PC, the iPhone or the iPad: sign in on a web page, open a
+vault, click a film. Two kinds of accounts: **users** only watch, **administrators** also rename, move,
+upload, cut and delete files. No film goes through the web player's own web space: the browser fetches
+it straight from your server.
+
+There are two ways, choose one:
+
+| | Web space of yours (shared hosting) | On this server |
+|---|---|---|
+| Address | for example `https://player.example.org` | `https://your-server` |
+| What you need | web space with PHP 7.4 or newer and pdo_sqlite | nothing more |
+| On the server | `sudo cryptbridge player add` | `sudo cryptbridge player web` |
+| Pairing | copy the pairing code into the web player | none, it pairs itself |
+
+**On web space of yours.** Install vault-player there (one file to upload, see its README), then run
+`sudo cryptbridge player add` on the server and type the web player's address. The server shows a
+**pairing code**, one long line that starts with `cbplayer1.`. In the web player, sign in as
+administrator, open *Menu > Servers > Add a server* and paste it. Several servers can be paired to one
+web player, and several web players to one server.
+
+**On this server.** Run `sudo cryptbridge player web`. It installs PHP (php-fpm, php-sqlite3), downloads
+the latest vault-player release (checked against its checksums) to `/var/www/vault-player` and pairs it
+with this server. Then open `https://your-server` in a browser: a browser lands on the web player, video
+players keep using WebDAV at the same address. **Create the first account right away**: the first account
+is the administrator. Run the same command again to update vault-player; accounts stay.
+
+What a web player can do on the server:
+
+- **Watch.** It plays what the browser can play: MP4, MOV and WebM with H.264, H.265 (HEVC) or AV1 in
+  most browsers. MKV plays in Chrome, Edge and Firefox, but not on the iPhone or iPad (Safari, and every
+  browser there, cannot open MKV): convert it to MP4 with one click. Subtitles next to the film
+  (`.srt`, `.vtt` with the same name) are shown.
+- **Change files** (administrators, if you allowed it when pairing): new folder, rename, move within a
+  vault, upload, delete. Deleted files go to a **trash** in the vault (`.trash`), from where they can be
+  restored, and are removed after 30 days.
+- **Cut and convert** with ffmpeg on the server, one job at a time: keep or remove parts of a film
+  without re-encoding (the result is saved as `NAME-cut.mp4` or `.mkv`, the original optionally goes to
+  the trash), or turn an MKV into an MP4 (video copied, audio converted only if the browser needs it).
+
+How it stays safe:
+
+- The web player never gets a password of your server. It holds a key of its own and gives the browser
+  **signed passes** that expire: 6 hours for watching, 15 minutes for changing files. The server checks
+  every request; changing files needs a pass of an administrator **and** a pairing that allows it
+  (`sudo cryptbridge player admin ADDRESS off` makes a web player read-only at once).
+- Only paired web pages may ask the server from a browser (CORS). Forged passes are counted by fail2ban
+  like wrong passwords. The passes are removed from Caddy's log.
+- The player service (`cryptbridge-player.service`) listens on this server only, runs as your desktop
+  user and sees only `~/CryptBridge`, never anything outside a vault (not even through links).
+- Nothing is ever deleted at once, only moved to the trash. A move between two vaults is refused.
+- `sudo cryptbridge player remove ADDRESS` ends a pairing: its passes stop working at once.
+
 ## Ports 80 and 443 for a website
 
 Need ports 80 and 443 for something else for a while, for example a website with nginx or Apache? Choose
@@ -286,6 +347,7 @@ Your files stay in the cloud the whole time; the servers only pass them through.
 | Streaming | WebDAV for your video player serves `~/CryptBridge`, read-only (`rclone-webdav.service`), behind Caddy with HTTPS; if rclone crashes, the service comes back by itself |
 | Firewall | allows 80/443 in ufw (also when ufw stays off, so they are open once it is switched on later), and keeps your SSH and remote-desktop ports open before switching ufw on |
 | Protection | the streaming access is read-only, so a guessed password cannot delete anything; repeated wrong passwords are blocked by fail2ban |
+| Web player | only after `sudo cryptbridge player add` or `player web`: python3 and ffmpeg, the service `cryptbridge-player.service` on `127.0.0.1:8091` behind Caddy at `https://ADDRESS/.player/`, the pairings in `/etc/cryptbridge/player.json` (root and your user's group only); with `player web` also php-fpm, php-sqlite3 and unzip and vault-player in `/var/www/vault-player` |
 | Desktop | icons *CryptBridge Vault* and *CryptBridge*, a file-manager bookmark, no film thumbnails, and the tray icon (started with the desktop through `~/.config/autostart/cryptbridge-tray.desktop`) |
 
 Problems with the server? See [Troubleshooting](troubleshooting.md#linux-server).
