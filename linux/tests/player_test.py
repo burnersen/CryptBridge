@@ -90,11 +90,12 @@ class UnixHTTP(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
 class RC(BaseHTTPRequestHandler):
     """The control connection of a mount (rclone --rc), as far as /v1/refresh uses it."""
     seen = []
+    queue = []
 
     def do_POST(self):
         body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
         RC.seen.append((self.path, json.loads(body or b"{}")))
-        out = b'{"forgotten": []}'
+        out = json.dumps({"queue": RC.queue} if self.path == "/vfs/queue" else {"forgotten": []}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(out)))
@@ -416,6 +417,28 @@ class PlayerTest(unittest.TestCase):
         self.assertEqual(self.request("POST", "/v1/op", token("r"), {"op": "remove", "path": "/Films/clip.bin"})[0], 403)
         self.assertTrue(os.path.exists(os.path.join(self.root, "Films", "clip.bin")))
         self.assertTrue(self.request("GET", "/v1/ping", token())[1]["remove"])
+
+    def test_uploads(self):
+        folder = os.path.join(self.root, "Films", "Up")
+        os.makedirs(folder)
+        for name in ("big.mp4", "big.mp4.8ed55ed7.partial", "old.mp4.0a1b2c3d.partial", "done.mp4"):
+            with open(os.path.join(folder, name), "w") as f:
+                f.write("x")
+        RC.queue = [{"name": "Up/big.mp4", "id": 1, "size": 1, "expiry": 0, "tries": 0, "delay": 5, "uploading": True}]
+        try:
+            entries = {e["name"]: e for e in self.request("GET", "/v1/list?path=/Films/Up", token())[1]["entries"]}
+            self.assertTrue(entries["big.mp4"].get("uploading"))
+            self.assertNotIn("big.mp4.8ed55ed7.partial", entries)  # rclone's half upload, while it runs
+            self.assertIn("old.mp4.0a1b2c3d.partial", entries)  # left behind: visible, so it can be deleted
+            self.assertNotIn("uploading", entries["done.mp4"])
+            self.assertEqual(self.op(op="rename", path="/Films/Up/big.mp4", name="b.mp4"), (409, {"error": "still uploading to the cloud"}))
+            self.assertEqual(self.op(op="remove", path="/Films/Up")[0], 409)  # a folder with an upload in it
+            self.assertEqual(self.op(op="move", path="/Films/Up/big.mp4", to="/Films")[0], 409)
+            self.assertEqual(self.op(op="rename", path="/Films/Up/done.mp4", name="d.mp4")[0], 200)
+        finally:
+            RC.queue = []
+        self.assertEqual(self.op(op="rename", path="/Films/Up/big.mp4", name="b.mp4")[0], 200)  # done uploading
+        self.assertEqual(self.op(op="remove", path="/Films/Up")[0], 200)
 
     def test_refresh(self):
         RC.seen.clear()

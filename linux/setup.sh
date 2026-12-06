@@ -28,7 +28,7 @@ set -Eeuo pipefail
 # Tool output is parsed below; it must not depend on the system language.
 export LC_ALL=C
 
-readonly CRYPTBRIDGE_VERSION="0.19.0"
+readonly CRYPTBRIDGE_VERSION="0.19.1"
 # The one rclone CryptBridge uses: everything is tested with exactly this
 # version, and the Windows program pins the same one. The checksums are those
 # of rclone's official ZIP files, from rclone's PGP-signed SHA256SUMS list.
@@ -2768,6 +2768,7 @@ write_player_program() {
 # GET  /v1/probe?path=          codecs, length and details of a video (ffprobe)
 # GET  /v1/trash?vault=          admin: what is in the trash of a vault
 # GET  /v1/refresh?path=        the mount forgets what it keeps of a folder (read afresh)
+#                               (/v1/list marks files the mount still uploads: "uploading")
 # POST /v1/op                   admin: mkdir, rename, move, remove (for good), trash, restore, delete
 # PUT  /v1/upload?path=&offset= admin: upload in parts, "&done=1" with the last
 # POST /v1/job                  admin: remux (MKV to MP4) or cut, lossless (ffmpeg),
@@ -3119,6 +3120,27 @@ def vault_socket(vaults_dir, rc_dir, name):
     return None
 
 
+def rc_call(service, vault, method, params, timeout):
+    """Asks the mount of a vault over its control socket; its answer (a dict),
+    or None when there is no socket or it does not answer as it should."""
+    sock = vault_socket(service.vaults_dir, service.rc_dir, vault)
+    if not sock:
+        return None
+    try:
+        conn = UnixHTTPConnection(sock, timeout)
+        conn.request("POST", "/" + method, json.dumps(params), {"Content-Type": "application/json"})
+        resp = conn.getresponse()
+        data = resp.read()
+        conn.close()
+        if resp.status != 200:
+            return None
+        answer = json.loads(data or b"{}")
+        return answer if isinstance(answer, dict) else None
+    except (OSError, ValueError) as e:
+        log("warn", "the mount does not answer", vault=vault, call=method, cause=str(e))
+        return None
+
+
 def refresh(service, path):
     """Makes the mount forget what it keeps of a folder, so the next listing
     comes fresh from the cloud (a file restored in the cloud's own trash shows
@@ -3126,19 +3148,57 @@ def refresh(service, path):
     parts = [p for p in path.split("/") if p]
     if not parts:
         return False
-    sock = vault_socket(service.vaults_dir, service.rc_dir, parts[0])
-    if not sock:
+    params = {"dir": "/".join(parts[1:])} if len(parts) > 1 else {}
+    return rc_call(service, parts[0], "vfs/forget", params, 20) is not None
+
+
+# While the mount still uploads a file to the cloud, rclone keeps it there as
+# NAME.HASH.partial and renames it at the end. Renaming, moving or deleting
+# the file meanwhile can leave that half upload behind for good (seen with
+# pCloud after cutting a 3.6 GB film): such changes wait until it is done.
+PARTIAL = re.compile(r"^(.+)\.[0-9A-Za-z]{4,32}\.partial$")
+
+
+def uploading(service, vault):
+    """The paths inside the vault that its mount still has to upload (rclone
+    vfs/queue), or an empty set when it cannot tell."""
+    data = rc_call(service, vault, "vfs/queue", {}, 3)
+    if not data:
+        return set()
+    return {str(q.get("name", "")).strip("/") for q in data.get("queue") or [] if isinstance(q, dict) and q.get("name")}
+
+
+def busy(service, path):
+    """True if path, or anything in it, is still being uploaded."""
+    parts = [p for p in path.split("/") if p]
+    if len(parts) < 2:
         return False
-    body = json.dumps({"dir": "/".join(parts[1:])} if len(parts) > 1 else {})
-    try:
-        conn = UnixHTTPConnection(sock, 20)
-        conn.request("POST", "/vfs/forget", body, {"Content-Type": "application/json"})
-        ok = conn.getresponse().status == 200
-        conn.close()
-    except OSError as e:
-        log("warn", "refresh: the mount does not answer", vault=parts[0], cause=str(e))
-        return False
-    return ok
+    rel = "/".join(parts[1:])
+    return any(n == rel or n.startswith(rel + "/") for n in uploading(service, parts[0]))
+
+
+def mark_uploads(service, path, entries):
+    """Marks the files of a listing that are still being uploaded and leaves
+    out rclone's NAME.HASH.partial of exactly those. A .partial without its
+    upload stays visible, so it can be deleted."""
+    parts = [p for p in path.split("/") if p]
+    if not parts:
+        return entries
+    queue = uploading(service, parts[0])
+    if not queue:
+        return entries
+    prefix = "/".join(parts[1:]) + "/" if len(parts) > 1 else ""
+    here = {n[len(prefix):] for n in queue if n.startswith(prefix) and "/" not in n[len(prefix):]}
+    out = []
+    for e in entries:
+        if not e["dir"]:
+            m = PARTIAL.match(e["name"])
+            if m and m.group(1) in here:
+                continue
+            if e["name"] in here:
+                e = dict(e, uploading=True)
+        out.append(e)
+    return out
 
 
 # --- trash --------------------------------------------------------------------
@@ -4029,7 +4089,7 @@ class Handler(BaseHTTPRequestHandler):
                 entries = self.service.store.list(path)
                 if reach == "some":
                     entries = [e for e in entries if may_list_entry(claims, posixpath.join(path, e["name"]), e["dir"])]
-                self.send_json({"path": path, "entries": entries})
+                self.send_json({"path": path, "entries": mark_uploads(self.service, path, entries)})
             elif route.startswith("/v1/file/"):
                 claims = self.auth()
                 path = self.allowed(claims, route[len("/v1/file"):], claims["scope"] == "a")
@@ -4165,6 +4225,8 @@ class Handler(BaseHTTPRequestHandler):
         path = self.allowed(claims, str(data.get("path", "")), admin=True)
         if path.count("/") < 2 and op != "mkdir":
             raise Refused(403, "the folder of a vault itself cannot be changed here")
+        if op in ("rename", "move", "remove", "trash") and busy(self.service, path):
+            raise Refused(409, "still uploading to the cloud")
         user = claims["user"]
         if op == "mkdir":
             name = data.get("name")

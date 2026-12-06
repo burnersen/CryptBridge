@@ -267,6 +267,8 @@ What a web player can do on the server:
   keep them in their own trash for a while. What older versions moved into the **trash** of a vault
   (`.trash`) can still be restored there and is removed after 30 days. *Read afresh* in a folder makes
   the mount forget what it keeps of it, so a file restored in the cloud shows up at once.
+  While the mount still uploads a file to the cloud, the list says so and renaming, moving or deleting
+  it waits until the upload is done (otherwise rclone can leave a half upload `NAME.XXXXXXXX.partial`).
 - **Cut and convert** with ffmpeg on the server, one job at a time: keep or remove parts of a film
   without re-encoding (the result is saved as `NAME-cut.mp4` or `.mkv`, the original can be deleted
   afterwards), or turn an MKV into an MP4 (video copied, audio converted only if the browser needs it).
