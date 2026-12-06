@@ -369,6 +369,10 @@ class PlayerTest(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual([s["codec"] for s in info["streams"]], ["h264", "ac3"])
         self.assertAlmostEqual(info["duration"], 6, delta=0.5)
+        video, audio = info["streams"][0], info["streams"][1]
+        self.assertTrue(video["fps"] and video["fps"] > 0, video)  # details for the web player
+        self.assertTrue(audio["sample_rate"] and audio["sample_rate"] > 0, audio)
+        self.assertTrue(info["bit_rate"] and info["bit_rate"] > 0, info)
 
         status, data = self.request("POST", "/v1/job", token("a"), {"kind": "remux", "path": "/Films/movie.mkv"})
         job = self.wait_job(data["job"]["id"])

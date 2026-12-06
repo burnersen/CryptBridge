@@ -28,7 +28,7 @@ set -Eeuo pipefail
 # Tool output is parsed below; it must not depend on the system language.
 export LC_ALL=C
 
-readonly CRYPTBRIDGE_VERSION="0.18.0"
+readonly CRYPTBRIDGE_VERSION="0.18.1"
 # The one rclone CryptBridge uses: everything is tested with exactly this
 # version, and the Windows program pins the same one. The checksums are those
 # of rclone's official ZIP files, from rclone's PGP-signed SHA256SUMS list.
@@ -2763,7 +2763,7 @@ write_player_program() {
 # GET  /v1/ping                 is the token good, what is allowed
 # GET  /v1/list?path=           a folder as JSON
 # GET  /v1/file/PATH            a file, with Range (seeking in videos)
-# GET  /v1/probe?path=          codecs and length of a video (ffprobe)
+# GET  /v1/probe?path=          codecs, length and details of a video (ffprobe)
 # GET  /v1/trash?vault=          admin: what is in the trash of a vault
 # POST /v1/op                   admin: mkdir, rename, move, trash, restore, delete
 # PUT  /v1/upload?path=&offset= admin: upload in parts, "&done=1" with the last
@@ -3154,8 +3154,27 @@ def purge_trash(store, now=None):
 # --- ffmpeg -------------------------------------------------------------------
 
 
+def frame_rate(text):
+    """ "24000/1001" -> 23.976, "25/1" -> 25.0, anything else -> None."""
+    try:
+        num, _, den = str(text or "").partition("/")
+        rate = float(num) / float(den or 1)
+    except (ValueError, ZeroDivisionError):
+        return None
+    return round(rate, 3) if 0 < rate < 1000 else None
+
+
+def to_int(value):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
 def probe(path):
-    """Codecs and length of a media file, from ffprobe."""
+    """Codecs and length of a media file, from ffprobe. The fields after the
+    first ones (fps, color_transfer, sample_rate, layout, bit_rate) came in
+    0.18.1 for the details in the web player; they may be None."""
     if not shutil.which("ffprobe"):
         raise Refused(501, "ffprobe is not installed")
     out = subprocess.run(
@@ -3175,16 +3194,20 @@ def probe(path):
         item = {"type": kind, "codec": s.get("codec_name", "?"), "lang": tags.get("language", ""), "title": tags.get("title", "")}
         if kind == "video":
             item.update(width=s.get("width"), height=s.get("height"), profile=s.get("profile", ""),
-                        pix_fmt=s.get("pix_fmt", ""), tag=s.get("codec_tag_string", ""))
+                        pix_fmt=s.get("pix_fmt", ""), tag=s.get("codec_tag_string", ""),
+                        fps=frame_rate(s.get("avg_frame_rate")) or frame_rate(s.get("r_frame_rate")),
+                        color_transfer=s.get("color_transfer", ""))
         if kind == "audio":
-            item.update(channels=s.get("channels"))
+            item.update(channels=s.get("channels"), sample_rate=to_int(s.get("sample_rate")),
+                        layout=s.get("channel_layout", ""))
         streams.append(item)
     fmt = data.get("format") or {}
     try:
         duration = float(fmt.get("duration") or 0)
     except ValueError:
         duration = 0.0
-    return {"format": fmt.get("format_name", ""), "duration": duration, "size": int(fmt.get("size") or 0), "streams": streams}
+    return {"format": fmt.get("format_name", ""), "duration": duration, "size": int(fmt.get("size") or 0),
+            "bit_rate": to_int(fmt.get("bit_rate")), "streams": streams}
 
 
 def remux_args(src, info, dst):
