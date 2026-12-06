@@ -18,6 +18,7 @@ import json
 import os
 import shutil
 import socket
+import socketserver
 import subprocess
 import sys
 import tempfile
@@ -82,6 +83,31 @@ class Site(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
+class UnixHTTP(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+
+
+class RC(BaseHTTPRequestHandler):
+    """The control connection of a mount (rclone --rc), as far as /v1/refresh uses it."""
+    seen = []
+
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        RC.seen.append((self.path, json.loads(body or b"{}")))
+        out = b'{"forgotten": []}'
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(out)))
+        self.end_headers()
+        self.wfile.write(out)
+
+    def address_string(self):
+        return "rc"
+
+    def log_message(self, *args):
+        pass
+
+
 class PlayerTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -121,10 +147,22 @@ class PlayerTest(unittest.TestCase):
         threading.Thread(target=cls.site.serve_forever, daemon=True).start()
         cls.logins = os.path.join(cls.tmp, "logins")
         os.makedirs(cls.logins, mode=0o700)
+        # A vault file of setup and a fake control socket of its mount (rclone --rc) for /v1/refresh.
+        cls.vaults = os.path.join(cls.tmp, "vaults")
+        os.makedirs(cls.vaults)
+        with open(os.path.join(cls.vaults, "1"), "w") as f:
+            f.write("# vault 1\nCB_VAULT_NAME=Films\nCB_SERVICE=pcloud\n")
+        with open(os.path.join(cls.vaults, "2"), "w") as f:
+            f.write("CB_VAULT_NAME=My\\ Backup\n")
+        cls.rcdir = os.path.join(cls.tmp, "run")
+        os.makedirs(os.path.join(cls.rcdir, "1"))
+        cls.rc = UnixHTTP(os.path.join(cls.rcdir, "1", "rc.sock"), RC)
+        threading.Thread(target=cls.rc.serve_forever, daemon=True).start()
         cls.port = free_port()
         cls.proc = subprocess.Popen([sys.executable, PLAYER, "serve", "--root", cls.root, "--addr", f"127.0.0.1:{cls.port}",
                                      "--config", cls.config, "--work", os.path.join(cls.tmp, "work"),
-                                     "--logins", cls.logins, "--allow-local-fetch", "yes"],
+                                     "--logins", cls.logins, "--allow-local-fetch", "yes",
+                                     "--vaults", cls.vaults, "--rc", cls.rcdir],
                                     stderr=subprocess.PIPE, text=True)
         cls.log = []
         threading.Thread(target=lambda: cls.log.extend(cls.proc.stderr), daemon=True).start()
@@ -363,12 +401,42 @@ class PlayerTest(unittest.TestCase):
             time.sleep(0.1)
         self.fail("job did not finish")
 
+    def test_remove_for_good(self):
+        os.makedirs(os.path.join(self.root, "Backup", "Gone", "Deep"))
+        for name in ("Backup/y.txt", "Backup/Gone/Deep/x.txt"):
+            with open(os.path.join(self.root, name), "w") as f:
+                f.write("x")
+        self.assertEqual(self.op(op="remove", path="/Backup/y.txt"), (200, {"ok": True, "path": ""}))
+        self.assertFalse(os.path.exists(os.path.join(self.root, "Backup", "y.txt")))
+        self.assertEqual(self.op(op="remove", path="/Backup/Gone")[0], 200)  # a folder with all it holds
+        self.assertFalse(os.path.exists(os.path.join(self.root, "Backup", "Gone")))
+        self.assertEqual(self.op(op="remove", path="/Backup")[0], 403)  # never a vault itself
+        self.assertEqual(self.op(op="remove", path="/Backup/.trash")[0], 403)
+        self.assertEqual(self.op(op="remove", path="/Backup/nothing.txt")[0], 404)
+        self.assertEqual(self.request("POST", "/v1/op", token("r"), {"op": "remove", "path": "/Films/clip.bin"})[0], 403)
+        self.assertTrue(os.path.exists(os.path.join(self.root, "Films", "clip.bin")))
+        self.assertTrue(self.request("GET", "/v1/ping", token())[1]["remove"])
+
+    def test_refresh(self):
+        RC.seen.clear()
+        self.assertEqual(self.request("GET", "/v1/refresh?path=/Films/Series", token()), (200, {"ok": True}))
+        self.assertEqual(RC.seen, [("/vfs/forget", {"dir": "Series"})])
+        self.assertEqual(self.request("GET", "/v1/refresh?path=/Films", token()), (200, {"ok": True}))
+        self.assertEqual(RC.seen[-1], ("/vfs/forget", {}))
+        # A vault without a running mount (no socket): nothing to forget, no error.
+        self.assertEqual(self.request("GET", "/v1/refresh?path=/Backup", token()), (200, {"ok": False}))
+        self.assertEqual(self.request("GET", "/v1/refresh?path=/Films/.hidden", token())[0], 403)
+
     @unittest.skipUnless(HAVE_FFMPEG, "no ffmpeg")
     def test_probe_remux_cut(self):
         status, info = self.request("GET", "/v1/probe?path=/Films/movie.mkv", token())
         self.assertEqual(status, 200)
         self.assertEqual([s["codec"] for s in info["streams"]], ["h264", "ac3"])
         self.assertAlmostEqual(info["duration"], 6, delta=0.5)
+        video, audio = info["streams"][0], info["streams"][1]
+        self.assertTrue(video["fps"] and video["fps"] > 0, video)  # details for the web player
+        self.assertTrue(audio["sample_rate"] and audio["sample_rate"] > 0, audio)
+        self.assertTrue(info["bit_rate"] and info["bit_rate"] > 0, info)
 
         status, data = self.request("POST", "/v1/job", token("a"), {"kind": "remux", "path": "/Films/movie.mkv"})
         job = self.wait_job(data["job"]["id"])
@@ -388,6 +456,14 @@ class PlayerTest(unittest.TestCase):
         self.assertEqual((job["state"], job["result"]), ("done", ["/Films/movie-cut.mkv"]), job)
         self.assertFalse(os.path.exists(os.path.join(self.root, "Films", "movie.mkv")))  # in the trash now
         self.assertEqual(os.listdir(os.path.join(self.tmp, "work")), [])
+
+        # 0.19.0: delete the original for good, no trash on the way.
+        trashed = len(os.listdir(os.path.join(self.root, "Films", ".trash")))
+        body = {"kind": "cut", "path": "/Films/movie-cut.mp4", "segments": [[0, 2]], "delete_original": True}
+        job = self.wait_job(self.request("POST", "/v1/job", token("a"), body)[1]["job"]["id"])
+        self.assertEqual((job["state"], job["message"]), ("done", "original deleted"), job)
+        self.assertFalse(os.path.exists(os.path.join(self.root, "Films", "movie-cut.mp4")))
+        self.assertEqual(len(os.listdir(os.path.join(self.root, "Films", ".trash"))), trashed)
 
         bad = {"kind": "cut", "path": "/Films/movie.mp4", "segments": [[3, 1]]}
         self.assertEqual(self.request("POST", "/v1/job", token("a"), bad)[0], 400)

@@ -263,11 +263,13 @@ What a web player can do on the server:
   browser there, cannot open MKV): convert it to MP4 with one click. Subtitles next to the film
   (`.srt`, `.vtt` with the same name) are shown.
 - **Change files** (administrators, if you allowed it when pairing): new folder, rename, move within a
-  vault, upload, delete. Deleted files go to a **trash** in the vault (`.trash`), from where they can be
-  restored, and are removed after 30 days.
+  vault, upload, delete. From 0.19.0 on, deleting removes files and folders at once; clouds like pCloud
+  keep them in their own trash for a while. What older versions moved into the **trash** of a vault
+  (`.trash`) can still be restored there and is removed after 30 days. *Read afresh* in a folder makes
+  the mount forget what it keeps of it, so a file restored in the cloud shows up at once.
 - **Cut and convert** with ffmpeg on the server, one job at a time: keep or remove parts of a film
-  without re-encoding (the result is saved as `NAME-cut.mp4` or `.mkv`, the original optionally goes to
-  the trash), or turn an MKV into an MP4 (video copied, audio converted only if the browser needs it).
+  without re-encoding (the result is saved as `NAME-cut.mp4` or `.mkv`, the original can be deleted
+  afterwards), or turn an MKV into an MP4 (video copied, audio converted only if the browser needs it).
 - **Load a video from the internet** (administrators): *Load from the internet* in a folder, paste the
   address of a video file or of a page of a video portal. The server loads it into its work folder, as a
   job like cutting, so the browser can be closed meanwhile. Only a file of at least 5 MB that ffprobe
@@ -297,7 +299,8 @@ How it stays safe:
   like wrong passwords. The passes are removed from Caddy's log.
 - The player service (`cryptbridge-player.service`) listens on this server only, runs as your desktop
   user and sees only `~/CryptBridge`, never anything outside a vault (not even through links).
-- Nothing is ever deleted at once, only moved to the trash. A move between two vaults is refused.
+- Deleting is for administrators only and never reaches a vault folder itself; the cloud's own trash
+  keeps what was deleted. A move between two vaults is refused.
 - Loading from the internet refuses addresses in the own network (localhost, 10.x, 192.168.x and so
   on), also after a redirect, so a link cannot reach services of this server or of your home network.
 - `sudo cryptbridge player remove ADDRESS` ends a pairing: its passes stop working at once.

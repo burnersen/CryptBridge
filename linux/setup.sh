@@ -28,7 +28,7 @@ set -Eeuo pipefail
 # Tool output is parsed below; it must not depend on the system language.
 export LC_ALL=C
 
-readonly CRYPTBRIDGE_VERSION="0.18.0"
+readonly CRYPTBRIDGE_VERSION="0.19.0"
 # The one rclone CryptBridge uses: everything is tested with exactly this
 # version, and the Windows program pins the same one. The checksums are those
 # of rclone's official ZIP files, from rclone's PGP-signed SHA256SUMS list.
@@ -2382,7 +2382,9 @@ ExecStart=/usr/bin/python3 $PLAYER_FILE serve \\
   --addr $PLAYER_ADDR \\
   --config $PLAYER_CONF \\
   --work $PLAYER_WORK_DIR \\
-  --logins $PLAYER_LOGINS_DIR
+  --logins $PLAYER_LOGINS_DIR \\
+  --vaults $VAULTS_DIR \\
+  --rc $RC_RUN_DIR
 Restart=always
 RestartSec=5
 NoNewPrivileges=yes
@@ -2763,9 +2765,10 @@ write_player_program() {
 # GET  /v1/ping                 is the token good, what is allowed
 # GET  /v1/list?path=           a folder as JSON
 # GET  /v1/file/PATH            a file, with Range (seeking in videos)
-# GET  /v1/probe?path=          codecs and length of a video (ffprobe)
+# GET  /v1/probe?path=          codecs, length and details of a video (ffprobe)
 # GET  /v1/trash?vault=          admin: what is in the trash of a vault
-# POST /v1/op                   admin: mkdir, rename, move, trash, restore, delete
+# GET  /v1/refresh?path=        the mount forgets what it keeps of a folder (read afresh)
+# POST /v1/op                   admin: mkdir, rename, move, remove (for good), trash, restore, delete
 # PUT  /v1/upload?path=&offset= admin: upload in parts, "&done=1" with the last
 # POST /v1/job                  admin: remux (MKV to MP4) or cut, lossless (ffmpeg),
 #                               or fetch: load a video from an address into a folder
@@ -2789,16 +2792,19 @@ write_player_program() {
 # to the download only.
 #
 #   python3 player.py serve --root DIR --addr 127.0.0.1:8091 --config FILE --work DIR [--logins DIR]
+#                           [--vaults DIR --rc DIR]  (vault files of setup, control sockets of the mounts)
 
 import base64
 import hashlib
 import hmac
+import http.client
 import http.cookiejar
 import ipaddress
 import json
 import os
 import posixpath
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -3053,6 +3059,88 @@ class Store:
         return candidate
 
 
+# --- delete for good, read a folder afresh ------------------------------------
+
+
+def remove(store, path):
+    """Deletes a file or a folder with all it holds, for good (0.19.0). The
+    cloud may keep it in its own trash (pCloud does). No rename on the way:
+    a move into the trash can fail on a cloud drive (Input/output error)."""
+    parts = [p for p in path.split("/") if p]
+    if len(parts) < 2 or (len(parts) == 2 and parts[1] == TRASH):
+        raise Refused(403, "the folder of a vault itself cannot be changed here")
+    full = store.real(path)
+    if os.path.isdir(full) and not os.path.islink(full):
+        shutil.rmtree(full)
+    else:
+        os.remove(full)
+    if len(parts) == 3 and parts[1] == TRASH:  # a whole trash entry: its note goes too
+        try:
+            os.remove(full + ".json")
+        except FileNotFoundError:
+            pass
+
+
+class UnixHTTPConnection(http.client.HTTPConnection):
+    """HTTP over the control socket of a vault's mount (rclone --rc)."""
+
+    def __init__(self, path, timeout):
+        super().__init__("cryptbridge", timeout=timeout)
+        self.socket_path = path
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(self.socket_path)
+
+
+def vault_socket(vaults_dir, rc_dir, name):
+    """The control socket of the mount of the vault NAME, from the vault files
+    of setup (CB_VAULT_NAME, written with %q), or None."""
+    try:
+        ids = sorted(os.listdir(vaults_dir))
+    except OSError:
+        return None
+    for vid in ids:
+        try:
+            with open(os.path.join(vaults_dir, vid), encoding="utf-8") as f:
+                lines = f.read().splitlines()
+        except (OSError, UnicodeDecodeError):
+            continue
+        for line in lines:
+            if line.startswith("CB_VAULT_NAME="):
+                try:
+                    value = shlex.split(line[len("CB_VAULT_NAME="):])
+                except ValueError:
+                    value = []
+                if value and value[0] == name:
+                    sock = os.path.join(rc_dir, vid, "rc.sock")
+                    return sock if os.path.exists(sock) else None
+    return None
+
+
+def refresh(service, path):
+    """Makes the mount forget what it keeps of a folder, so the next listing
+    comes fresh from the cloud (a file restored in the cloud's own trash shows
+    up at once, not after the directory cache time). True if the mount did."""
+    parts = [p for p in path.split("/") if p]
+    if not parts:
+        return False
+    sock = vault_socket(service.vaults_dir, service.rc_dir, parts[0])
+    if not sock:
+        return False
+    body = json.dumps({"dir": "/".join(parts[1:])} if len(parts) > 1 else {})
+    try:
+        conn = UnixHTTPConnection(sock, 20)
+        conn.request("POST", "/vfs/forget", body, {"Content-Type": "application/json"})
+        ok = conn.getresponse().status == 200
+        conn.close()
+    except OSError as e:
+        log("warn", "refresh: the mount does not answer", vault=parts[0], cause=str(e))
+        return False
+    return ok
+
+
 # --- trash --------------------------------------------------------------------
 
 
@@ -3154,8 +3242,27 @@ def purge_trash(store, now=None):
 # --- ffmpeg -------------------------------------------------------------------
 
 
+def frame_rate(text):
+    """ "24000/1001" -> 23.976, "25/1" -> 25.0, anything else -> None."""
+    try:
+        num, _, den = str(text or "").partition("/")
+        rate = float(num) / float(den or 1)
+    except (ValueError, ZeroDivisionError):
+        return None
+    return round(rate, 3) if 0 < rate < 1000 else None
+
+
+def to_int(value):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
 def probe(path):
-    """Codecs and length of a media file, from ffprobe."""
+    """Codecs and length of a media file, from ffprobe. The fields after the
+    first ones (fps, color_transfer, sample_rate, layout, bit_rate) came in
+    0.19.0 for the details in the web player; they may be None."""
     if not shutil.which("ffprobe"):
         raise Refused(501, "ffprobe is not installed")
     out = subprocess.run(
@@ -3175,16 +3282,20 @@ def probe(path):
         item = {"type": kind, "codec": s.get("codec_name", "?"), "lang": tags.get("language", ""), "title": tags.get("title", "")}
         if kind == "video":
             item.update(width=s.get("width"), height=s.get("height"), profile=s.get("profile", ""),
-                        pix_fmt=s.get("pix_fmt", ""), tag=s.get("codec_tag_string", ""))
+                        pix_fmt=s.get("pix_fmt", ""), tag=s.get("codec_tag_string", ""),
+                        fps=frame_rate(s.get("avg_frame_rate")) or frame_rate(s.get("r_frame_rate")),
+                        color_transfer=s.get("color_transfer", ""))
         if kind == "audio":
-            item.update(channels=s.get("channels"))
+            item.update(channels=s.get("channels"), sample_rate=to_int(s.get("sample_rate")),
+                        layout=s.get("channel_layout", ""))
         streams.append(item)
     fmt = data.get("format") or {}
     try:
         duration = float(fmt.get("duration") or 0)
     except ValueError:
         duration = 0.0
-    return {"format": fmt.get("format_name", ""), "duration": duration, "size": int(fmt.get("size") or 0), "streams": streams}
+    return {"format": fmt.get("format_name", ""), "duration": duration, "size": int(fmt.get("size") or 0),
+            "bit_rate": to_int(fmt.get("bit_rate")), "streams": streams}
 
 
 def remux_args(src, info, dst):
@@ -3573,7 +3684,10 @@ class Jobs:
                 self.deliver(job, tmp, folder, stem + ".mp4", 0.7)
             else:
                 self.cut(job, src, info, workdir, folder, stem, ext)
-            if job.params.get("trash_original"):
+            if job.params.get("delete_original"):
+                remove(self.store, job.path)
+                job.message = "original deleted"
+            elif job.params.get("trash_original"):
                 trash(self.store, job.path)
                 job.message = "original moved to the trash"
         finally:
@@ -3757,8 +3871,9 @@ class Jobs:
 
 
 class Service:
-    def __init__(self, root, config, work, logins=""):
+    def __init__(self, root, config, work, logins="", vaults_dir="", rc_dir=""):
         self.store = Store(root)
+        self.vaults_dir, self.rc_dir = vaults_dir, rc_dir
         self.config_file = config
         self.work = work
         self.logins = Logins(logins)
@@ -3901,7 +4016,8 @@ class Handler(BaseHTTPRequestHandler):
                 claims = self.auth()
                 self.send_json({"ok": True, "version": VERSION, "admin": claims["client"]["admin"], "scope": claims["scope"],
                                 "ffmpeg": bool(shutil.which("ffmpeg")), "user": claims["user"], "fetch": True,
-                                "ytdlp": bool(shutil.which("yt-dlp")), "logins": bool(self.service.logins.folder)})
+                                "ytdlp": bool(shutil.which("yt-dlp")), "logins": bool(self.service.logins.folder),
+                                "remove": True, "refresh": True})
             elif route == "/v1/list":
                 claims = self.auth()
                 path = clean_path(self.param("path", "/"))
@@ -3918,6 +4034,12 @@ class Handler(BaseHTTPRequestHandler):
                 claims = self.auth()
                 path = self.allowed(claims, route[len("/v1/file"):], claims["scope"] == "a")
                 self.send_file(path)
+            elif route == "/v1/refresh":
+                claims = self.auth()
+                path = clean_path(self.param("path", "/"))
+                if is_hidden(path) or may_list(claims, path) is None:
+                    raise Refused(403, "the token is not for this path")
+                self.send_json({"ok": refresh(self.service, path)})
             elif route == "/v1/probe":
                 claims = self.auth()
                 path = self.allowed(claims, self.param("path", ""))
@@ -4079,6 +4201,9 @@ class Handler(BaseHTTPRequestHandler):
             if in_trash(path):
                 raise Refused(400, "already in the trash")
             result = trash(store, path)
+        elif op == "remove":
+            remove(store, path)
+            result = ""
         elif op == "restore":
             result = restore(store, path)
         elif op == "delete":
@@ -4101,7 +4226,7 @@ class Handler(BaseHTTPRequestHandler):
         path = self.allowed(claims, str(data.get("path", "")), admin=True)
         if in_trash(path):
             raise Refused(400, "restore the file first")
-        params = {"trash_original": bool(data.get("trash_original"))}
+        params = {"trash_original": bool(data.get("trash_original")), "delete_original": bool(data.get("delete_original"))}
         if kind == "fetch":
             # path is the folder the video goes to, inside a vault.
             if path == "/" or not os.path.isdir(self.service.store.real(path)):
@@ -4197,7 +4322,8 @@ def serve(args):
     host, port = addr.rsplit(":", 1)
     global FETCH_LOCAL
     FETCH_LOCAL = opts.get("--allow-local-fetch") == "yes"
-    Handler.service = Service(root, config, work, opts.get("--logins", ""))
+    Handler.service = Service(root, config, work, opts.get("--logins", ""),
+                              opts.get("--vaults", "/etc/cryptbridge/vaults"), opts.get("--rc", "/run/cryptbridge"))
     os.makedirs(work, mode=0o700, exist_ok=True)
     for name in os.listdir(work):  # leftovers of jobs cut off by a restart
         shutil.rmtree(os.path.join(work, name), ignore_errors=True)
